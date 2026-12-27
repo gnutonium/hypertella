@@ -1,0 +1,405 @@
+//! The worker owns the node. Applications submit commands and poll replies independently.
+use crate::{
+    Event, Hit, Job, Key, Profile, catalog::Catalog, node::Node, routing::Stats, wire::MAX_HOPS,
+};
+use anyhow::{Context, Result, anyhow};
+use std::{
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    thread,
+};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub public_key: Key,
+    pub ultra: bool,
+    pub ultrapeers: usize,
+    pub leaves: usize,
+    pub shares: usize,
+    pub downloads: usize,
+    pub scan_progress: Option<String>,
+    pub route_occupancy: usize,
+    pub stats: Stats,
+}
+#[derive(Clone, Debug)]
+pub struct PeerInfo {
+    pub id: u64,
+    pub key: Key,
+    pub ultra: bool,
+    pub outbound: bool,
+}
+#[derive(Clone, Debug)]
+pub struct SearchInfo {
+    pub number: u64,
+    pub text: String,
+    pub status: &'static str,
+    pub results: usize,
+}
+
+/// A submitted operation. Poll once per frame with [Self::try_recv], use
+/// `.await` in async code, or [Self::wait] on a blocking application thread.
+/// Dropping the reply does not undo the command.
+#[must_use = "observe the response to handle failures"]
+pub struct Request<T>(oneshot::Receiver<Result<T>>);
+impl<T> Request<T> {
+    /// Returns None while pending. After receiving a result, discard this request.
+    pub fn try_recv(&mut self) -> Option<Result<T>> {
+        match self.0.try_recv() {
+            Ok(value) => Some(value),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => Some(Err(anyhow!("client stopped"))),
+        }
+    }
+    /// Blocks until completion.
+    ///
+    /// # Panics
+    /// Panics inside a Tokio runtime. Use `.await` there instead.
+    pub fn wait(self) -> Result<T> {
+        self.0.blocking_recv().context("client stopped")?
+    }
+}
+impl<T> Future for Request<T> {
+    type Output = Result<T>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0)
+            .poll(cx)
+            .map(|value| value.context("client stopped")?)
+    }
+}
+
+type Reply<T> = oneshot::Sender<Result<T>>;
+enum Command {
+    Call(Box<dyn FnOnce(&mut Node) + Send>),
+    Browse(Key, Reply<u64>),
+    Block(Key, bool, Reply<()>),
+    Action(String, &'static str, Reply<()>),
+}
+
+/// A running node. No terminal, signal handlers or caller-provided runtime are required.
+/// Call [Self::shutdown] before reusing the profile. Dropping the client requests
+/// shutdown without waiting for the background thread.
+pub struct Client {
+    key: Key,
+    commands: mpsc::Sender<Command>,
+    events: broadcast::Receiver<Event>,
+    worker: thread::JoinHandle<Result<()>>,
+}
+
+impl Client {
+    /// Open or create a profile and start sharing its downloads directory.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::start(Profile::load(path.as_ref())?)
+    }
+    /// Start a previously configured profile. This waits for local setup, not discovery.
+    pub fn start(profile: Profile) -> Result<Self> {
+        let (commands, rx) = mpsc::channel(32);
+        let (tx, events) = broadcast::channel(128);
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("hypertella".into())
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async move {
+                        let mut node = Node::start(profile).await?;
+                        let _ = ready.send(node.router.local);
+                        let result = drive(&mut node, rx, tx).await;
+                        let stopped = node.stop().await;
+                        result.and(stopped)
+                    })
+            })?;
+        let Ok(key) = started.recv() else {
+            join(worker)?;
+            anyhow::bail!("client stopped during startup")
+        };
+        Ok(Self {
+            key,
+            commands,
+            events,
+            worker,
+        })
+    }
+    pub fn public_key(&self) -> Key {
+        self.key
+    }
+    /// Drain queued commands, cancel pending browses, stop transfers, save state and join the worker.
+    /// This may block, so call it outside the GUI's rendering path.
+    pub fn shutdown(self) -> Result<()> {
+        drop(self.commands);
+        join(self.worker)
+    }
+    /// Poll without waiting. Lagged means the oldest events were overwritten.
+    pub fn try_event(&mut self) -> Result<Option<Event>> {
+        use broadcast::error::TryRecvError;
+        match self.events.try_recv() {
+            Ok(e) => Ok(Some(e)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Lagged(n)) => Ok(Some(Event::Lagged(n))),
+            Err(TryRecvError::Closed) => Err(anyhow!("client stopped")),
+        }
+    }
+    /// Wait for a notification without polling.
+    pub async fn event(&mut self) -> Result<Event> {
+        match self.events.recv().await {
+            Ok(e) => Ok(e),
+            Err(broadcast::error::RecvError::Lagged(n)) => Ok(Event::Lagged(n)),
+            Err(broadcast::error::RecvError::Closed) => Err(anyhow!("client stopped")),
+        }
+    }
+    fn submit<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> Request<T> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(e) = self.commands.try_send(make(tx)) {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Err(anyhow!("client command queue: {e}")));
+            return Request(rx);
+        }
+        Request(rx)
+    }
+    fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Node) -> Result<T> + Send + 'static,
+    ) -> Request<T> {
+        self.submit(|reply| {
+            Command::Call(Box::new(move |node| {
+                let _ = reply.send(f(node));
+            }))
+        })
+    }
+    pub fn status(&self) -> Request<Status> {
+        self.call(|n| {
+            let r = &n.router;
+            let ultrapeers = r.peers.values().filter(|p| p.ultra).count();
+            Ok(Status {
+                public_key: r.local,
+                ultra: r.ultra,
+                ultrapeers,
+                leaves: r.peers.len() - ultrapeers,
+                shares: r.catalog.files.len(),
+                downloads: n.queue.store.jobs.len(),
+                scan_progress: n.scan_progress(),
+                route_occupancy: r.aggregate.occupancy(),
+                stats: r.stats,
+            })
+        })
+    }
+    pub fn peers(&self) -> Request<Vec<PeerInfo>> {
+        self.call(|n| {
+            Ok(n.router
+                .peers
+                .values()
+                .map(|p| PeerInfo {
+                    id: p.id,
+                    key: p.key,
+                    ultra: p.ultra,
+                    outbound: p.outbound,
+                })
+                .collect())
+        })
+    }
+    pub fn blocked(&self) -> Request<Vec<Key>> {
+        self.call(|n| Ok(n.router.blocked.iter().copied().collect()))
+    }
+    /// Resolve a hexadecimal public key or a current session ID such as `p1`.
+    pub fn resolve(&self, peer: impl Into<String>) -> Request<Key> {
+        let peer = peer.into();
+        self.call(move |n| n.resolve(&peer))
+    }
+    /// Remember a peer and attempt to connect when capacity permits.
+    /// Use [Event::PeerConnected] or [Self::peers] to confirm a connection.
+    pub fn connect(&self, key: Key) -> Request<()> {
+        self.call(move |n| n.connect(key))
+    }
+    pub fn block(&self, key: Key) -> Request<()> {
+        self.submit(|tx| Command::Block(key, true, tx))
+    }
+    pub fn unblock(&self, key: Key) -> Request<()> {
+        self.submit(|tx| Command::Block(key, false, tx))
+    }
+    /// Share an immutable catalog snapshot without copying every file.
+    pub fn shares(&self) -> Request<Arc<Catalog>> {
+        self.call(|n| Ok(n.router.catalog.clone()))
+    }
+    /// Schedule a scan. Completion or failure is delivered via the event stream.
+    pub fn rescan(&self) -> Request<()> {
+        self.call(|n| {
+            n.request_scan();
+            Ok(())
+        })
+    }
+    /// Save the profile and download queue. Each scan saves its own index.
+    pub fn save(&self) -> Request<()> {
+        self.call(|n| {
+            n.profile.save()?;
+            n.queue.save()
+        })
+    }
+    /// Returns a search number immediately after dispatch. Results arrive later.
+    pub fn search(&self, text: impl Into<String>) -> Request<u64> {
+        let text = text.into();
+        self.call(move |n| n.router.search(&text, MAX_HOPS - 1))
+    }
+    /// Resolves to a search number when the direct listing arrives.
+    pub fn browse(&self, key: Key) -> Request<u64> {
+        self.submit(|tx| Command::Browse(key, tx))
+    }
+    pub fn searches(&self) -> Request<Vec<SearchInfo>> {
+        self.call(|n| {
+            Ok(n.router
+                .searches
+                .iter()
+                .map(|s| SearchInfo {
+                    number: s.number,
+                    text: s.text.clone(),
+                    status: s.status,
+                    results: s.hits.len(),
+                })
+                .collect())
+        })
+    }
+    pub fn results(&self, search: u64) -> Request<Vec<Hit>> {
+        self.call(move |n| {
+            Ok(n.router
+                .searches
+                .iter()
+                .find(|s| s.number == search)
+                .context("unknown search")?
+                .hits
+                .clone())
+        })
+    }
+    pub fn clear_search(&self, search: u64) -> Request<()> {
+        self.call(move |n| {
+            n.router.clear(search);
+            Ok(())
+        })
+    }
+    pub fn result_numbers(&self) -> Request<Vec<u64>> {
+        self.call(|n| {
+            Ok(n.router
+                .searches
+                .iter()
+                .flat_map(|s| &s.hits)
+                .map(|h| h.result_no)
+                .collect())
+        })
+    }
+    pub fn result(&self, number: u64) -> Request<Hit> {
+        self.call(move |n| hit(n, number))
+    }
+    /// Enqueue by result number. None uses the shared downloads directory.
+    pub fn download(&self, number: u64, destination: Option<PathBuf>) -> Request<String> {
+        self.call(move |n| {
+            let result = hit(n, number)?;
+            n.queue.enqueue(&n.profile, result, destination.as_deref())
+        })
+    }
+    pub fn downloads(&self) -> Request<Vec<Job>> {
+        self.call(|n| Ok(n.queue.store.jobs.clone()))
+    }
+    pub fn job(&self, id: impl Into<String>) -> Request<Job> {
+        let id = id.into();
+        self.call(move |n| {
+            n.queue
+                .store
+                .jobs
+                .iter()
+                .find(|j| j.id == id)
+                .cloned()
+                .context("unknown download")
+        })
+    }
+    pub fn pause(&self, id: impl Into<String>) -> Request<()> {
+        self.submit(|tx| Command::Action(id.into(), "pause", tx))
+    }
+    pub fn resume(&self, id: impl Into<String>) -> Request<()> {
+        self.submit(|tx| Command::Action(id.into(), "resume", tx))
+    }
+    /// Removes the job and deletes any unfinished partial file.
+    pub fn remove(&self, id: impl Into<String>) -> Request<()> {
+        self.submit(|tx| Command::Action(id.into(), "remove", tx))
+    }
+}
+fn hit(n: &Node, number: u64) -> Result<Hit> {
+    n.router
+        .searches
+        .iter()
+        .flat_map(|s| &s.hits)
+        .find(|h| h.result_no == number)
+        .cloned()
+        .context("unknown result")
+}
+fn join(worker: thread::JoinHandle<Result<()>>) -> Result<()> {
+    worker
+        .join()
+        .map_err(|_| anyhow!("client thread panicked"))?
+}
+
+type Listing = (Key, Reply<u64>, Result<Vec<crate::Offer>>);
+
+async fn dispatch(
+    node: &mut Node,
+    command: Command,
+    events: &broadcast::Sender<Event>,
+    listings: &mut tokio::task::JoinSet<Listing>,
+) {
+    match command {
+        Command::Call(f) => f(node),
+        Command::Block(key, block, tx) => {
+            let _ = tx.send(node.block(key, block).await);
+        }
+        Command::Action(id, action, tx) => {
+            let result = node.queue.action(&id, action).await;
+            if result.is_ok()
+                && let Some(job) = node.queue.store.jobs.iter().find(|job| job.id == id)
+            {
+                let _ = events.send(Event::download(job));
+            }
+            let _ = tx.send(result);
+        }
+        Command::Browse(key, tx) => {
+            if listings.len() >= 2 {
+                let _ = tx.send(Err(anyhow!("too many pending browses")));
+                return;
+            }
+            match node.browse_request(key) {
+                Ok(fetch) => {
+                    listings.spawn(async move { (key, tx, fetch.await) });
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                }
+            }
+        }
+    }
+}
+
+async fn drive(
+    node: &mut Node,
+    mut commands: mpsc::Receiver<Command>,
+    events: broadcast::Sender<Event>,
+) -> Result<()> {
+    let mut timer = tokio::time::interval(std::time::Duration::from_millis(25));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut listings = tokio::task::JoinSet::<Listing>::new();
+    loop {
+        tokio::select! {
+            _ = timer.tick() => {
+                for event in node.tick_events().await? {
+                    let _ = events.send(event);
+                }
+            }
+            Some(listing) = listings.join_next(), if !listings.is_empty() => {
+                let (key, reply, result) = listing?;
+                let _ = reply.send(node.finish_browse(key, result));
+            }
+            command = commands.recv() => {
+                let Some(command) = command else { return Ok(()) };
+                dispatch(node, command, &events, &mut listings).await;
+            }
+        }
+    }
+}

@@ -1,14 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use hypertella::{
+    Client, Event,
     downloads::{Hit, STATES},
-    node::Node,
-    wire::MAX_HOPS,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use std::{path::Path, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
-pub const COMMANDS: &str = "help status peers connect block blocked unblock search query queries results browse info magnet download downloads pause resume remove clear shares rescan monitor sleep save quit exit";
-const HELP: &str = "Search    search <text or URN>   queries   results [q1]   browse <p1 or key>
+const HELP: &str =
+    "Search    search <text or urn:sha256:<hex>>   queries   results [q1]   browse <p1 or key>
 Files     info <1 or d1>   magnet <1>   download <1> [path]   downloads [status]
 Queue     pause <d1>   resume <d1>   remove <d1>   clear complete
 Network   status   peers   connect <key>   block <key>   blocked   unblock <key>
@@ -20,7 +19,7 @@ Use clear q1 to close one search, or clear to close all searches.
 Removing a download deletes its partial file.";
 #[derive(Default)]
 pub struct Shell {
-    pub monitor: String,
+    monitor: String,
     pub sleep: Option<Duration>,
 }
 fn parse(line: &str) -> Result<Vec<String>> {
@@ -84,12 +83,7 @@ fn selector(s: &str, prefix: &str, items: &[(u64, &str)], states: &[&str]) -> Re
 }
 fn magnet(h: &Hit) -> String {
     let encode = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
-    let xt = h
-        .offer
-        .sha1_urn
-        .as_ref()
-        .map(|u| format!("xt={}&", encode(u)))
-        .unwrap_or_default();
+    let xt = format!("xt={}&", encode(&hypertella::wire::urn(h.offer.sha256)));
     format!(
         "magnet:?{xt}xl={}&dn={}",
         h.offer.file_size,
@@ -116,17 +110,22 @@ fn selections(args: &[String]) -> (String, &[String]) {
     (args[..i].join(""), &args[i..])
 }
 impl Shell {
-    pub fn show(&self, node: &Node, msg: &str) -> bool {
-        (matches!(self.monitor.as_str(), "on" | "all")
-            || self.monitor == "downloads" && msg.starts_with("DOWNLOAD "))
-            && !node
-                .profile
-                .cfg()
-                .monitor_ignore_events
-                .iter()
-                .any(|e| msg.split_whitespace().next() == Some(e))
+    pub fn report(&self, ignored: &[String], event: Event) {
+        if matches!(event, Event::ScanError(_)) {
+            println!("{event}");
+            return;
+        }
+        let enabled = match self.monitor.as_str() {
+            "on" | "all" => true,
+            "downloads" => matches!(event, Event::Download { .. }),
+            _ => false,
+        };
+        if enabled && !ignored.iter().any(|name| name == event.name()) {
+            println!("{event}");
+        }
     }
-    pub async fn execute(&mut self, n: &mut Node, line: &str) -> Result<bool> {
+
+    pub async fn execute(&mut self, n: &Client, line: &str) -> Result<bool> {
         let words = parse(line)?;
         let Some((cmd, args)) = words.split_first() else {
             return Ok(false);
@@ -156,22 +155,32 @@ impl Shell {
             "quit" | "exit" => return Ok(true),
             "help" => println!("{HELP}"),
             "status" => {
-                let ultras = n.router.peers.values().filter(|p| p.ultra).count();
+                let status = n.status().await?;
                 println!(
                     "key {}\nrole {}  ultrapeers {}  leaves {}  shares {}  downloads {}",
-                    hex::encode(n.router.local),
-                    role(n.router.ultra),
-                    ultras,
-                    n.router.peers.len() - ultras,
-                    n.router.catalog.files.len(),
-                    n.queue.store.jobs.len()
+                    hex::encode(status.public_key),
+                    role(status.ultra),
+                    status.ultrapeers,
+                    status.leaves,
+                    status.shares,
+                    status.downloads
                 );
-                if let Some(progress) = n.scan_progress() {
+                let stats = status.stats;
+                println!(
+                    "route occupancy {}%  queries sent {}  filtered {}  dropped {}  duplicates {}",
+                    status.route_occupancy,
+                    stats.sent,
+                    stats.filtered,
+                    stats.dropped,
+                    stats.duplicates
+                );
+                if let Some(progress) = status.scan_progress {
                     println!("{progress}")
                 }
             }
             "peers" => {
-                for p in n.router.peers.values() {
+                let peers = n.peers().await?;
+                for p in &peers {
                     println!(
                         "p{}  {}  {}  {}",
                         p.id,
@@ -180,69 +189,67 @@ impl Shell {
                         hex::encode(p.key)
                     )
                 }
-                if n.router.peers.is_empty() {
+                if peers.is_empty() {
                     println!("No peers connected")
                 }
             }
             "blocked" => {
-                for k in &n.profile.cfg().blocked_keys {
-                    println!("{k}")
+                for k in n.blocked().await? {
+                    println!("{}", hex::encode(k))
                 }
             }
             "shares" => {
-                if let Some(progress) = n.scan_progress() {
+                if let Some(progress) = n.status().await?.scan_progress {
                     println!("{progress} • showing indexed files")
                 }
-                for s in &n.router.catalog.files {
+                for s in &n.shares().await?.files {
                     println!(
                         "{}  {} bytes  {}",
-                        s.offer.file_index, s.offer.file_size, s.offer.file_name
+                        hypertella::wire::urn(s.offer.sha256),
+                        s.offer.file_size,
+                        s.offer.file_name
                     )
                 }
             }
             "rescan" => {
-                n.request_scan();
+                n.rescan().await?;
                 println!("Scanning in the background. Use status to check progress.")
             }
             "save" => {
-                n.profile.save()?;
-                n.queue.save()?;
+                n.save().await?;
                 println!("Saved")
             }
             "connect" | "block" | "unblock" | "browse" => {
-                let k = n.resolve(arg()?)?;
+                let k = n.resolve(arg()?).await?;
                 match cmd {
                     "connect" => {
-                        n.connect(k)?;
+                        n.connect(k).await?;
                         println!("Remembered {}", hex::encode(k))
                     }
                     "browse" => {
                         let id = n.browse(k).await?;
-                        println!(
-                            "q{id}  {} results",
-                            n.router.searches.last().unwrap().hits.len()
-                        )
+                        println!("q{id}  {} results", n.results(id).await?.len())
                     }
                     _ => {
-                        n.block(k, cmd == "block").await?;
+                        if cmd == "block" {
+                            n.block(k).await?
+                        } else {
+                            n.unblock(k).await?
+                        }
                         println!("{cmd} {}", hex::encode(k))
                     }
                 }
             }
             "search" | "query" => {
                 let q = args.join(" ");
-                // Leave room for the final ultrapeer to reach a matching leaf.
-                let id = n.router.search(&q, MAX_HOPS - 1)?;
+                let id = n.search(&q).await?;
                 println!("q{id}  {q}")
             }
             "queries" => {
-                for s in &n.router.searches {
+                for s in n.searches().await? {
                     println!(
                         "q{}  {}  {} results  {}",
-                        s.number,
-                        s.status,
-                        s.hits.len(),
-                        s.text
+                        s.number, s.status, s.results, s.text
                     )
                 }
             }
@@ -276,7 +283,7 @@ impl Shell {
         Ok(false)
     }
 }
-async fn select(n: &mut Node, cmd: &str, args: &[String]) -> Result<()> {
+async fn select(n: &Client, cmd: &str, args: &[String]) -> Result<()> {
     let explicit = if cmd == "clear" {
         args.first()
             .map(String::as_str)
@@ -307,58 +314,56 @@ async fn select(n: &mut Node, cmd: &str, args: &[String]) -> Result<()> {
         )
     }
     if searches {
-        let items: Vec<_> = n
-            .router
-            .searches
-            .iter()
-            .map(|q| (q.number, q.status))
-            .collect();
+        let queries = n.searches().await?;
+        let items: Vec<_> = queries.iter().map(|q| (q.number, q.status)).collect();
         let ids = selector(&s, "q", &items, &["active", "complete", "failed"])?;
         for id in ids {
             if cmd == "clear" {
-                n.router.clear(id)
-            } else if let Some(q) = n.router.searches.iter().find(|q| q.number == id) {
-                println!("q{id}  {}  {} results", q.text, q.hits.len());
-                for h in &q.hits {
+                n.clear_search(id).await?
+            } else if let Some(q) = queries.iter().find(|q| q.number == id) {
+                let hits = n.results(id).await?;
+                println!("q{id}  {}  {} results", q.text, hits.len());
+                for h in &hits {
                     result(h)
                 }
             }
         }
     } else if matches!(cmd, "download" | "magnet") || cmd == "info" && !s.starts_with('d') {
-        let hits: Vec<_> = n.router.searches.iter().flat_map(|q| &q.hits).collect();
-        let items: Vec<_> = hits.iter().map(|h| (h.result_no, "")).collect();
+        let items: Vec<_> = n
+            .result_numbers()
+            .await?
+            .into_iter()
+            .map(|id| (id, ""))
+            .collect();
         let ids = selector(&s, "", &items, &[])?;
         ensure!(
             rest.is_empty() || ids.len() == 1,
             "a destination requires one result"
         );
         for id in ids {
-            let h = hits.iter().find(|h| h.result_no == id).unwrap();
+            let h = &n.result(id).await?;
             match cmd {
                 "magnet" => println!("{}", magnet(h)),
                 "info" => {
                     result(h);
                     println!(
-                        "source {}\nvia {}  hops {}\n{}",
+                        "source {}\nvia {}  hops {}\n{}\n{}",
                         h.public_key,
                         h.via_peer_key,
                         h.query_hops,
+                        hypertella::wire::urn(h.offer.sha256),
                         magnet(h)
                     )
                 }
                 _ => {
-                    let job =
-                        n.queue
-                            .enqueue(&n.profile, (*h).clone(), rest.first().map(Path::new))?;
+                    let job = n.download(id, rest.first().map(PathBuf::from)).await?;
                     println!("{job}  {}", h.offer.file_name)
                 }
             }
         }
     } else {
-        let items: Vec<_> = n
-            .queue
-            .store
-            .jobs
+        let jobs = n.downloads().await?;
+        let items: Vec<_> = jobs
             .iter()
             .filter_map(|j| Some((j.id.strip_prefix('d')?.parse().ok()?, j.status.as_str())))
             .collect();
@@ -366,13 +371,7 @@ async fn select(n: &mut Node, cmd: &str, args: &[String]) -> Result<()> {
         for id in ids {
             let id = format!("d{id}");
             if matches!(cmd, "info" | "downloads") {
-                let j = n
-                    .queue
-                    .store
-                    .jobs
-                    .iter()
-                    .find(|j| j.id == id)
-                    .context("missing job")?;
+                let j = jobs.iter().find(|j| j.id == id).context("missing job")?;
                 println!(
                     "{}  {}  {}/{}  {}",
                     j.id, j.status, j.bytes_completed, j.file_size, j.file_name
@@ -397,9 +396,12 @@ async fn select(n: &mut Node, cmd: &str, args: &[String]) -> Result<()> {
                     }
                 }
             } else {
-                n.queue
-                    .action(&id, if cmd == "clear" { "remove" } else { cmd })
-                    .await?;
+                match cmd {
+                    "pause" => n.pause(&id).await?,
+                    "resume" => n.resume(&id).await?,
+                    "clear" | "remove" => n.remove(&id).await?,
+                    _ => bail!("invalid download action"),
+                }
                 println!("{cmd} {id}")
             }
         }

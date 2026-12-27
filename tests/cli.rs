@@ -1,3 +1,4 @@
+#![cfg(feature = "cli")]
 use hypertella::config::{Document, read_json, save_json};
 use std::{fs, process::Command};
 #[test]
@@ -27,12 +28,45 @@ fn init_run_status() {
         b"hello",
     )
     .unwrap();
-    let text = run(&[
-        "run", "--exec", "status", "--exec", "shares", "--exec", "quit",
-    ]);
+    let queue = path.parent().unwrap().join("hypertella-downloads.json");
+    let cache = path.parent().unwrap().join("share-index.json");
+    for file in [&queue, &cache] {
+        fs::write(file, b"existing data").unwrap()
+    }
+    let script = [
+        "run",
+        "--exec",
+        "monitor on",
+        "--exec",
+        "status",
+        "--exec",
+        "rescan",
+        "--exec",
+        "SHARES",
+        "--exec",
+        "quit",
+    ];
+    let text = run(&script);
+    assert!(text.contains("SCAN_COMPLETE 1"));
     assert!(text.contains("sample.txt"));
+    assert!(
+        text.contains(
+            "urn:sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        )
+    );
+    assert!(text.contains("route occupancy"));
+    for file in [&queue, &cache] {
+        assert_eq!(fs::read(file).unwrap(), b"existing data")
+    }
     assert!(text.contains("Public key"));
     assert!(!text.contains(&doc.state.seed));
+    doc.config
+        .monitor_ignore_events
+        .push("SCAN_COMPLETE".into());
+    save_json(&path, &doc).unwrap();
+    let filtered = run(&script);
+    assert!(filtered.contains("sample.txt"));
+    assert!(!filtered.contains("SCAN_COMPLETE"));
     let before = fs::read(&path).unwrap();
     assert!(run(&["status"]).contains("0 downloads"));
     assert_eq!(fs::read(path).unwrap(), before);

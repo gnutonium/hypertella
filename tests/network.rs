@@ -62,7 +62,7 @@ fn profile(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn routed_search_and_http() {
+async fn routed_search_and_native_transfer() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let rt = libudx::UdxRuntime::new().unwrap();
         let mut cfg = HyperDhtConfig::default();
@@ -109,19 +109,18 @@ async fn routed_search_and_http() {
         let source = nodes[3].router.local;
         // The outgoing TTL at the first ultrapeer will be one. It must
         // already have the remote aggregate, including the source leaf.
-        for _ in 0..150 {
-            if nodes[0]
-                .router
-                .peers
-                .values()
-                .any(|p| p.ultra && p.table.matches(&hypertella::qrp::words("needle")))
-            {
+        for _ in 0..300 {
+            if nodes[0].router.peers.values().any(|p| {
+                p.ultra
+                    && p.table
+                        .matches(&hypertella::wire::Query::new("needle").unwrap().bits)
+            }) {
                 break;
             }
             pump(&mut nodes).await;
         }
         let search = nodes[2].router.search("needle", 2).unwrap();
-        for _ in 0..150 {
+        for _ in 0..300 {
             let logs = pump(&mut nodes).await;
             assert!(
                 !logs[4].contains("QUERY_RECEIVED"),
@@ -138,6 +137,15 @@ async fn routed_search_and_http() {
         let hit = s.hits[0].clone();
         assert_eq!(hit.public_key, hex::encode(source));
         assert_eq!(hit.query_hops, 3);
+        assert_eq!(
+            hit.offer.sha256,
+            hypertella::catalog::digest(
+                fs::File::open(dir.join("source/downloads/needle.bin")).unwrap()
+            )
+            .unwrap()
+        );
+        assert_eq!(seeker.router.stats.sent, 2);
+        let hash = hit.offer.sha256;
         let partial = dir.join("partial.bin");
         fs::write(&partial, &bytes[..12345]).unwrap();
         let id = seeker
@@ -164,6 +172,31 @@ async fn routed_search_and_http() {
         assert_eq!(j.status, "complete", "{:?}", j.error);
         assert!(fs::read(&partial).unwrap() == bytes);
         assert_eq!(nodes[2].router.peers.len(), 1);
+        let urn = hypertella::wire::urn(hash);
+        nodes[2].router.search(&urn, 2).unwrap();
+        for _ in 0..300 {
+            pump(&mut nodes).await;
+            if !nodes[2].router.searches[2].hits.is_empty() {
+                break;
+            }
+        }
+        let seeker = &mut nodes[2];
+        let h = seeker.router.searches[2].hits[0].clone();
+        assert_eq!(h.offer.sha256, hash);
+        // A corrupt prefix must fail verification even if the resumed tail is valid.
+        let bad = dir.join("wrong-prefix.bin");
+        fs::write(&bad, b"bad prefix").unwrap();
+        seeker
+            .queue
+            .enqueue(&seeker.profile, h, Some(&bad))
+            .unwrap();
+        for _ in 0..300 {
+            pump(&mut nodes).await;
+            if nodes[2].queue.store.jobs[1].status == "verification_failed" {
+                break;
+            }
+        }
+        assert_eq!(nodes[2].queue.store.jobs[1].status, "verification_failed");
         for n in &mut nodes {
             n.stop().await.unwrap()
         }
@@ -195,7 +228,11 @@ async fn auto_discovery_qrp_updates_and_restart() {
         let (_, root, _) = spawn(&rt, cfg).await.unwrap();
         let bs = format!("127.0.0.1:{}", root.local_port().await.unwrap());
         let tmp = tempfile::tempdir().unwrap();
-        let a = profile(tmp.path(), "alice", Mode::Auto, bs.clone(), None);
+        // Keep the fixture usable on low-memory hosts. Election tests inject
+        // available RAM to cover both automatic bootstrap and delayed promotion.
+        let mut a = profile(tmp.path(), "alice", Mode::Ultra, bs.clone(), None);
+        a.doc.config.max_leaf_connections = 1;
+        a.save().unwrap();
         let b = profile(tmp.path(), "bob", Mode::Auto, bs, None);
         let mut nodes = vec![Node::start(a).await.unwrap()];
         for _ in 0..40 {
@@ -203,7 +240,7 @@ async fn auto_discovery_qrp_updates_and_restart() {
         }
         assert!(nodes[0].router.ultra);
         nodes.push(Node::start(b).await.unwrap());
-        for _ in 0..150 {
+        for _ in 0..300 {
             pump(&mut nodes).await;
             if nodes.iter().all(|n| n.router.peers.len() == 1) {
                 break;
@@ -213,14 +250,30 @@ async fn auto_discovery_qrp_updates_and_restart() {
         assert_eq!(nodes[0].router.peers.len(), 1);
         fs::write(nodes[1].profile.shared.join("spaces here.txt"), b"abcd").unwrap();
         nodes[1].rescan().await.unwrap();
-        let terms = hypertella::qrp::words("spaces");
-        for _ in 0..100 {
+        let terms = hypertella::wire::Query::new("spaces").unwrap().bits;
+        // Leaf publication and aggregate publication can each wait one interval.
+        for _ in 0..300 {
             pump(&mut nodes).await;
             if nodes[0].router.aggregate.matches(&terms) {
                 break;
             }
         }
         assert!(nodes[0].router.aggregate.matches(&terms));
+        assert_eq!(
+            nodes[1]
+                .router
+                .peers
+                .values()
+                .next()
+                .unwrap()
+                .capacity
+                .leaves,
+            0
+        );
+        assert_eq!(
+            nodes[1].profile.doc.state.recent,
+            vec![hex::encode(nodes[0].router.local)]
+        );
         nodes[0].router.search("spaces", 3).unwrap();
         for _ in 0..100 {
             pump(&mut nodes).await;

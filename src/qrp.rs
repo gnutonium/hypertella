@@ -1,29 +1,42 @@
-//! Mandatory Gnutella QRP1. No negotiation, compression or 4-bit patches.
-use anyhow::{Result, ensure};
-use std::collections::BTreeSet;
+//! Fixed-size, ephemeral routing summaries. No filenames or file-to-peer maps.
+use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
-pub const RESET: &[u8] = &[0, 0, 0, 1, 0, 1];
-const PATCH: &[u8] = &[1, 1, 1, 0, 1];
-const LEN: usize = 65536 / 8;
+const LEN: usize = 8192;
+// Keep content lookups in their own eighth. Large collections of unique
+// hashes cannot saturate the substring filter.
+const TEXT_BITS: u16 = 57344;
+pub fn hash_slot(hash: [u8; 32]) -> u16 {
+    TEXT_BITS + (u16::from_le_bytes([hash[0], hash[1]]) & 8191)
+}
 
-pub fn words(text: &str) -> BTreeSet<String> {
+pub fn words(text: &str) -> Vec<String> {
     text.nfkd()
         .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
         .flat_map(char::to_lowercase)
         .collect::<String>()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| s.len() > 1)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect()
 }
-fn slot(term: &str) -> usize {
-    let mut value = 0u32;
-    for (i, c) in term.to_ascii_lowercase().encode_utf16().enumerate() {
-        value ^= u32::from(c & 255) << ((i % 4) * 8);
-    }
-    (value.wrapping_mul(0x4f1bbcdc) >> 16) as usize
+
+// Every substring accepted by the local matcher has a subset of the
+// containing word's byte trigrams. Short terms impose no restriction.
+fn slots(word: &str) -> impl Iterator<Item = u16> + '_ {
+    word.as_bytes().windows(3).map(|gram| {
+        let hash = Sha256::digest(gram);
+        u16::from_le_bytes([hash[0], hash[1]]) % TEXT_BITS
+    })
 }
+
+pub fn filter(words: &[String]) -> Vec<u16> {
+    let mut bits: Vec<_> = words.iter().flat_map(|w| slots(w)).collect();
+    bits.sort_unstable();
+    bits.dedup();
+    bits
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Table(Vec<u8>);
 impl Default for Table {
@@ -32,73 +45,54 @@ impl Default for Table {
     }
 }
 impl Table {
+    pub fn decode(data: &[u8]) -> anyhow::Result<Self> {
+        anyhow::ensure!(data.len() == LEN, "invalid route size");
+        Ok(Self(data.to_vec()))
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
     pub fn add(&mut self, word: &str) {
-        if word.len() < 3 {
-            return;
+        for i in slots(word) {
+            self.set(i)
         }
-        for n in (0..=word.len()).rev().take(6) {
-            if n <= 3 && n < word.len() {
-                break;
-            }
-            if let Some(term) = word.get(..n) {
-                let i = slot(term);
-                self.0[i / 8] |= 0x80 >> (i % 8);
-            }
-        }
+    }
+    pub fn set(&mut self, i: u16) {
+        self.0[usize::from(i) / 8] |= 1 << (i % 8)
     }
     pub fn union(&mut self, other: &Self) {
-        for (byte, x) in self.0.iter_mut().zip(&other.0) {
-            *byte |= *x
+        for (a, b) in self.0.iter_mut().zip(&other.0) {
+            *a |= *b
         }
     }
-    pub fn matches(&self, terms: &BTreeSet<String>) -> bool {
-        let (mut n, mut hits) = (0, 0);
-        for word in terms.iter().filter(|s| s.len() >= 3) {
-            let i = slot(word);
-            n += 1;
-            if self.0[i / 8] & (0x80 >> (i % 8)) != 0 {
-                hits += 1
-            }
-        }
-        3 * hits >= 2 * n
+    pub fn matches(&self, bits: &[u16]) -> bool {
+        bits.iter()
+            .all(|&i| self.0[usize::from(i) / 8] & (1 << (i % 8)) != 0)
     }
-    pub fn patch(&self) -> Vec<u8> {
-        [PATCH, &self.0].concat()
-    }
-    pub fn apply(&mut self, data: &[u8]) -> Result<()> {
-        ensure!(
-            data.len() == LEN + PATCH.len() && data.starts_with(PATCH),
-            "expected uncompressed one-bit QRP1 patch"
-        );
-        for (byte, delta) in self.0.iter_mut().zip(&data[PATCH.len()..]) {
-            *byte ^= *delta
-        }
-        Ok(())
+    pub fn occupancy(&self) -> usize {
+        self.0
+            .iter()
+            .map(|b| b.count_ones() as usize)
+            .sum::<usize>()
+            * 100
+            / (8 * LEN)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn qrp1() {
-        assert_eq!(slot("ndf"), 4953);
-        assert_eq!(slot("ND"), 54193);
+    fn filters_preserve_substrings() {
         let mut t = Table::default();
-        t.add("ndf");
-        t.add("cafeteria");
-        assert_eq!(t.patch()[5 + 4953 / 8], 0x40);
-        assert!(t.matches(&words("ndf Café unknown")));
-        assert!(!t.matches(&words("ndf unknown")));
-        let mut other = Table::default();
-        other.apply(&t.patch()).unwrap();
-        assert!(other == t);
-        other.apply(&t.patch()).unwrap();
-        assert!(other == Table::default());
-        let mut bad = t.patch();
-        bad[4] = 4;
-        assert!(other.apply(&bad).is_err());
-        bad[4] = 1;
-        bad[3] = 1;
-        assert!(other.apply(&bad).is_err());
+        for w in words("Hypertella Café 東京") {
+            t.add(&w)
+        }
+        for term in ["tella", "per", "cafe", "fé", "京", "x"] {
+            assert!(t.matches(&filter(&words(term))))
+        }
+        assert!(!t.matches(&filter(&words("missing"))));
+        assert!(Table::decode(&[0; 10]).is_err());
+        assert_eq!(Table::decode(&[255; LEN]).unwrap().occupancy(), 100);
     }
 }

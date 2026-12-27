@@ -1,37 +1,60 @@
-# Hypertella protocol
+# Hypertella wire protocol
 
-Hypertella implements a deliberately incompatible subset of Gnutella. Start with [the public API](src/lib.rs) and [node composition](src/node.rs).
+The [node](src/node.rs) uses [HyperDHT](src/transport.rs) for discovery and authenticated encrypted streams. Only the owner indexes its files. Peers retain lossy routing summaries for the life of a search connection. The DHT carries no file records. A peer that receives a query, hit or browse response can see its contents.
 
-## Transport
+## Discovery and roles
 
-[Network](src/transport.rs) uses HyperDHT directly. A persistent 32-byte random seed determines the node’s key pair. The public key is a 32-byte value on the wire and 64 hexadecimal digits in the CLI. Every node announces its listening key for direct connections. Only ultrapeers announce on the discovery topic. Both roles look up that topic. The public topic is SHA-256 of the UTF-8 string `hypertella/1/public`. Saved keys are dialed directly. Discovery supplies peers, never filenames or search results.
+Each persistent 32-byte seed identifies a node by a 32-byte public key. Every node announces its listener under the HyperDHT hash of its public key. Only ultrapeers announce on the discovery topic, SHA-256 of the UTF-8 string `hypertella/1/public`.
 
-The [session handler](src/session.rs) reads the first encrypted message on each stream. A search session opens with `HYPERTELLA CONNECT/1.0\r\nX-Ultrapeer: False\r\n\r\n`. The answer is `HYPERTELLA/1.0 200 OK\r\nX-Ultrapeer: True\r\n\r\n`. Each end sets its own header to `True` for an ultrapeer or `False` for a leaf. Leaf-to-leaf search connections are rejected. HTTP requests on the same key go to the [HTTP handler](src/http.rs) without a search handshake.
+On startup the node tries explicit keys and a shuffled cache of up to 32 recent ultrapeers. It deduplicates and shuffles discovery results. With no spare mesh slots it skips the topic lookup and renews announcements every 180–240 seconds. With spare slots it refreshes after 45–75 seconds, or 5–10 seconds when disconnected. Losing a peer can accelerate this schedule.
 
-## Search
+A leaf maintains up to three ultrapeer connections by default. An ultrapeer accepts up to 40 mesh neighbors and 100 leaves. When at least four mesh neighbors occupy a full mesh, an incoming ultrapeer with spare mesh capacity can replace a neighbor. A randomized 60–180 second cooldown limits turnover. Role and overall caps still apply at admission.
 
-Each Noise write on a search session contains one [Gnutella descriptor](src/wire.rs). The 23-byte header contains a 16-byte random ID, one byte each for type, TTL and hops, then the payload length as a little-endian uint32. The maximum TTL plus hops is four. A CLI search starts with TTL three to reserve one hop for a terminal leaf. Each mesh relay decrements TTL and increments hops. A matching leaf can receive a final copy with TTL one within the four-hop bound. Repeated queries are suppressed by ID and replies use the first return route. Routes expire after two minutes.
+In auto mode an isolated leaf can promote immediately after a successful lookup returns no eligible peers and there are no pending outbound attempts. Otherwise an uninterrupted shortage of leaf slots across all attached ultrapeers, including no connections, triggers promotion after 20–90 seconds. An automatic ultrapeer with no leaves can demote after 10 minutes plus 20–90 seconds if it has at least three neighbors, all have at least eight leaf slots and at least one has a lower key. This avoids simultaneous demotion of every member of an isolated group. A role change renegotiates search links. Direct transfers have independent streams. See [overlay.rs](src/overlay.rs).
 
-| Type                    | Payload                                                                        |
-| ----------------------- | ------------------------------------------------------------------------------ |
-| 0x30 ROUTE_TABLE_UPDATE | Mandatory QRP1 RESET and PATCH, TTL 1, hops 0                                  |
-| 0x80 QUERY              | Two zero bytes, UTF-8 search text, NUL, then optional URNs separated by 0x1c   |
-| 0x81 QUERY_HIT          | One-byte result count, 32-byte source public key, then up to 50 result records |
+Both automatic promotion paths sample [available RAM](src/memory.rs) only when promotion is due. A reading of 2 GiB or less, or an unavailable reading, prevents promotion. An isolated leaf can retry at the next successful empty lookup. A sustained shortage must wait another randomized interval. This check does not disconnect an existing ultrapeer or override a manually selected role. A network made up entirely of low-memory clients needs a manually configured ultrapeer.
 
-A result record contains two little-endian uint32 values for file index and byte length, a NUL-terminated UTF-8 filename and a NUL-terminated SHA-1 URN or empty field. Files larger than 4,294,967,295 bytes are excluded from the catalog. The source key doubles as the peer identity. A forwarded result is a referral. The downloader connects to the advertised key and verifies the content against the supplied URN when available.
+## Frames
 
-## Query routing
+Each encrypted message is one frame. Integers are unsigned and little endian. Numbers in brackets below are byte counts. Single-byte fields omit the count. The first byte selects the type. The version byte is `1`.
 
-The fork uses the established 1-bit XOR extension to [Gnutella QRP](https://github.com/gnutonium/Gnutonium/blob/main/docs/QRP). There is one supported profile. The RESET bytes are `00 00 00 01 00 01` for 65,536 slots and infinity 1. PATCH begins with `01 01 01 00 01` for a single uncompressed 1-bit patch, followed by 8,192 bytes. Slot zero is the high bit of the first byte. A set bit toggles that slot. Initial publication and each changed table use a fresh RESET and full PATCH. Subsequent XOR patches can also update an initialized table. Other patch formats and queries before initialization close the connection.
+| Type | Fields following the type byte |
+| --- | --- |
+| 1 HELLO | version, role (0 leaf or 1 ultra), free leaf slots, free mesh slots, optional initial referral key [32] |
+| 2 ROUTE | replacement bitmap [8192] |
+| 3 QUERY | TTL, hops, random ID [16], credits [2], query |
+| 4 HIT | TTL, hops, query ID [16], result group on search streams. Only the result group on browse streams |
+| 5 BROWSE | version |
+| 6 GET | version, SHA-256 [32], offset [8], length [8] |
+| 7 DATA | GET acknowledgement, chunk bytes, or empty browse terminator as described below |
+| 8 ERROR | reason (1 unsupported request, 2 unavailable file, 3 bad range, 4 full role) |
 
-The [hash](src/qrp.rs) and [keyword rules](src/qrp.rs) come from Gnutonium. Tables include ZIP member names. Leaves send their own tables to their ultrapeers. They answer searches locally and never relay them. Ultrapeers exchange the bitwise union of their own table and their attached leaves’ tables. They recompute the union when a leaf joins, changes its table or disconnects. Neighboring ultrapeer tables are excluded from the union.
+The initiator sends HELLO, GET or BROWSE. For search, both peers send HELLO. Leaf-to-leaf search sessions are invalid. Free slot counts saturate at 255. A leaf must advertise zero free leaf slots. An ultrapeer may introduce one connected ultrapeer with free leaf slots. A referral is a dial candidate. A successful handshake is required for admission. Later HELLO frames from ultrapeers update capacity only. Roles are fixed during a session.
 
-The [router](src/routing.rs) checks the recipient’s table on every delivery to a leaf and when sending to another ultrapeer with an outgoing TTL of one. An earlier hop can reach files outside the next ultrapeer’s aggregate, so a miss there cannot rule out a match. It passes URN-only and short queries through when there are no eligible terms. The source checks actual filenames and URNs.
+After HELLO, a leaf sends its ROUTE to its ultrapeer. Two ultrapeers exchange ROUTE frames. Search traffic follows this exchange. Malformed frames can close the stream. See [session.rs](src/session.rs) and [wire.rs](src/wire.rs).
 
-## HTTP
+## Routing summaries
 
-- `GET /` with `Accept: application/x-gnutella-packets` returns concatenated QUERY_HIT descriptors for up to 1,000 shares.
-- `GET /uri-res/N2R?urn:sha1:…` looks up a file by content. `GET /get/<index>/<encoded-name>` handles offers without a URN.
-- File requests support HEAD and single byte ranges. Resume requires a matching 206 response, Content-Range and Content-Length. Completed files are size checked and SHA-1 checked when enabled and supplied.
+[Tokenization](src/qrp.rs) applies NFKD, strips U+0300 through U+036F, lowercases, splits on non-alphanumeric characters and drops empty terms. Every query term must be a substring of a token from the same relative file path. Archive contents are excluded.
 
-HTTP connections use the same public key as search. Each request opens its own encrypted HyperDHT stream. No TCP fallback or reverse connection request exists.
+For each overlapping three-byte window of a normalized token, read the first two SHA-256 bytes as a little-endian integer and reduce modulo 57,344. Set that bit, least significant bit first within a byte. Reserve the top 8,192 bits for exact content searches. Set bit 57,344 plus the low 13 bits of the first little-endian 16 bits of the content hash. Unique file hashes cannot saturate the text partition.
+
+A name query requires all its trigram bits. Terms under three bytes impose no filter. An exact query requires its hash bit. Collisions, saturation and combining multiple files can give false positives. Stale summaries can temporarily hide new shares. Summaries can reveal probable term or hash membership.
+
+An ultrapeer ORs its local table with those of attached leaves only. The node batches changes and sends changed aggregates at most once per second, apart from session initialization and catch-up. Only terminal leaf deliveries and the last mesh hop use the recipient filter. Earlier mesh hops can reach files outside the next neighbor's summary.
+
+## Bounded searches
+
+A query is byte 0 followed by up to 2,048 bytes of UTF-8 text, or byte 1 followed by a raw 32-byte SHA-256. The CLI accepts `urn:sha256:<64 hex digits>`. Control characters and queries without a searchable term are invalid.
+
+[Policy](src/policy.rs) permits three rounds. The client starts at TTL 1 with 16 credits, then uses TTL 2 with 64 after one second and TTL 3 with 256 two seconds later. Ten distinct results stop further expansion. A fresh ID per round permits revisiting a neighborhood with a greater TTL. The origin merges identical offers from the same source. Clearing the search cancels later rounds.
+
+The origin divides the budget among recipients. Every recipient spends one credit and may distribute only the remainder. A leaf never relays. Each matching terminal leaf gets one credit. With mesh candidates, at most half the available credits go to leaves. The rest split evenly across up to four randomly selected ultrapeers. Unused credits expire. Cooperating nodes therefore send at most 336 QUERY frames per search, excluding replies, control traffic and transport retries.
+
+QUERY credits must be in the range 1–256. TTL must be positive and TTL plus hops cannot exceed four. Mesh forwarding decrements TTL and increments hops. A matching leaf can receive a final copy with TTL 1 within the hop bound. The first arrival establishes a reverse route for up to 120 seconds. [Routing](src/routing.rs) bounds this cache at 8,192 IDs and limits each route to 1,000 returned offers. The origin keeps up to 1,000 results across all rounds of a search. Each peer can submit 10 queries per second with a burst of 40. The node forwards up to 200 queries per second with a burst of 800.
+
+## Offers and direct transfers
+
+Each responding peer sends at most one result group per query ID. A result group contains a count (1–50), source key [32] and that many offers. Each offer has SHA-256 [32], file size [8], filename length [2] and 1–1,024 UTF-8 bytes without controls. A direct hit must identify its sender. Routed hits start at zero hops with TTL equal to the query distance and follow the reverse route.
+
+[Transfers](src/transfer.rs) use separate encrypted streams to the source key. BROWSE returns up to 1,000 offers in HIT groups and ends with a one-byte DATA frame. GET specifies a half-open byte range. The server checks for overflow, file changes and out-of-bounds requests. On success it echoes the entire request with the GET byte replaced by DATA. Subsequent DATA frames each carry 1–65,536 file bytes. The requested length ends the transfer. A downloader checks the acknowledgement before appending, rejects excess or truncated data, checks final size and by default verifies the SHA-256 of the entire file including any resumed prefix.

@@ -2,12 +2,12 @@ mod commands;
 mod terminal;
 use anyhow::{Context, Result, bail, ensure};
 use commands::Shell;
-use hypertella::{config::Profile, node::Node};
+use hypertella::{Client, Profile};
 use std::{
     collections::VecDeque,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 const USAGE: &str = "Hypertella  •  Search and share files over HyperDHT
@@ -22,7 +22,7 @@ const USAGE: &str = "Hypertella  •  Search and share files over HyperDHT
   -h, --help         Show this guide
 
 Everything in downloads is shared by default, including completed files.";
-#[tokio::main(worker_threads = 3)]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut file = PathBuf::from("hypertella.json");
@@ -64,75 +64,79 @@ async fn main() -> Result<()> {
         "Sharing {} including completed downloads",
         profile.shared.display()
     );
-    let mut node = Node::start(profile).await?;
+    let ignored = profile.cfg().monitor_ignore_events.clone();
+    let mut client = Client::start(profile)?;
     println!(
         "Public key {}\nType help for commands.",
-        hex::encode(node.router.local)
+        hex::encode(client.public_key())
     );
     let result = tokio::select! {
-        result=run(&mut node,scripts)=>result,
-        _=shutdown()=>Ok(()),
+        result = run(&mut client, scripts, &ignored) => result,
+        _ = shutdown() => Ok(()),
     };
-    node.stop().await?;
+    client.shutdown()?;
     result
 }
 async fn shutdown() {
     #[cfg(unix)]
     if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        tokio::select! {_=sig.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+        tokio::select! {
+            _ = sig.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
         return;
     }
     let _ = tokio::signal::ctrl_c().await;
 }
-async fn run(n: &mut Node, mut scripts: VecDeque<String>) -> Result<()> {
+async fn run(client: &mut Client, mut scripts: VecDeque<String>, ignored: &[String]) -> Result<()> {
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let mut prompt = terminal::Prompt::default();
     let mut shell = Shell::default();
     let (tx, mut rx) = mpsc::channel(32);
-    if !tty {
-        std::thread::spawn(move || {
-            for line in io::stdin().lines().map_while(Result::ok) {
-                if tx.blocking_send(line).is_err() {
-                    break;
+    std::thread::spawn(move || {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    loop {
+        let line = if let Some(line) = scripts.pop_front() {
+            if line.trim().eq_ignore_ascii_case("shares") {
+                while client.status().await?.scan_progress.is_some() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }
-        });
-    }
-    let mut wake = Instant::now();
-    let mut timer = tokio::time::interval(Duration::from_millis(25));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        timer.tick().await;
-        for msg in n.tick().await? {
-            if msg.starts_with("SCAN_ERROR ") || shell.show(n, &msg) {
-                prompt.message(&msg)?
+            while let Some(event) = client.try_event()? {
+                shell.report(ignored, event);
             }
-        }
-        if Instant::now() < wake {
-            continue;
-        }
-        // A scripted listing expects a complete snapshot. Interactive
-        // commands stay available throughout the scan.
-        if scripts.front().is_some_and(|s| s.trim() == "shares") && n.scan_progress().is_some() {
-            continue;
-        }
-        let line = if let Some(s) = scripts.pop_front() {
-            s
-        } else if tty {
-            let Some(s) = prompt.poll(n)? else { continue };
-            s
+            line
         } else {
-            match rx.try_recv() {
-                Ok(s) => s,
-                Err(mpsc::error::TryRecvError::Empty) => continue,
-                Err(_) => break,
+            if tty {
+                print!("hy> ");
+                io::stdout().flush()?
+            }
+            loop {
+                tokio::select! {
+                    line = rx.recv() => match line {
+                        Some(s) => break s,
+                        None => return Ok(()),
+                    },
+                    event = client.event() => shell.report(ignored, event?),
+                }
             }
         };
-        match shell.execute(n, &line).await {
+        match shell.execute(client, &line).await {
             Ok(true) => break,
             Ok(false) => {
-                if let Some(d) = shell.sleep.take() {
-                    wake = Instant::now() + d
+                if let Some(delay) = shell.sleep.take() {
+                    let sleep = tokio::time::sleep(delay);
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            _ = &mut sleep => break,
+                            event = client.event() => shell.report(ignored, event?),
+                        }
+                    }
                 }
             }
             Err(e) => eprintln!("Error: {e:#}"),

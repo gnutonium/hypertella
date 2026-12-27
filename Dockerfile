@@ -1,6 +1,6 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /build
-COPY Cargo.toml Cargo.lock hypertella.json.example ./
+COPY Cargo.toml Cargo.lock LIBRARY.md hypertella.json.example ./
 COPY src ./src
 RUN cargo build --locked --release
 

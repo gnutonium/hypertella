@@ -1,6 +1,7 @@
 *
 !Cargo.toml
 !Cargo.lock
+!LIBRARY.md
 !src/
 !src/*.rs
 !hypertella.json.example

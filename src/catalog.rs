@@ -1,14 +1,14 @@
 use crate::{
     config::{read_json, save_json},
-    qrp::{Table, words},
-    wire::{Offer, Query},
+    qrp::{Table, hash_slot, words},
+    wire::{Hash, Offer, Query},
 };
 use anyhow::{Result, ensure};
-use data_encoding::BASE32_NOPAD;
+
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     fs::{self, File},
     io::{Read, Seek},
     path::{Path, PathBuf},
@@ -58,11 +58,11 @@ pub fn checked_file(path: &Path, append: bool) -> Result<File> {
     );
     Ok(f)
 }
-pub fn digest(f: File) -> Result<String> {
+pub fn digest(f: File) -> Result<Hash> {
     hash_file(f, |_| Ok(()))
 }
-fn hash_file(mut f: File, mut update: impl FnMut(usize) -> Result<()>) -> Result<String> {
-    let mut hash = Sha1::new();
+fn hash_file(mut f: File, mut update: impl FnMut(usize) -> Result<()>) -> Result<Hash> {
+    let mut hash = Sha256::new();
     let mut buf = [0u8; 65536];
     f.rewind()?;
     loop {
@@ -73,18 +73,16 @@ fn hash_file(mut f: File, mut update: impl FnMut(usize) -> Result<()>) -> Result
         update(n)?;
         hash.update(&buf[..n]);
     }
-    Ok(format!(
-        "urn:sha1:{}",
-        BASE32_NOPAD.encode(&hash.finalize())
-    ))
+    Ok(hash.finalize().into())
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
     rel: PathBuf,
-    size: u32,
+    size: u64,
     mtime_ns: u128,
-    sha1_urn: String,
+    #[serde(with = "crate::config::hash_hex")]
+    sha256: Hash,
 }
 #[derive(Serialize, Deserialize, Default)]
 struct Index {
@@ -97,49 +95,19 @@ fn timestamp(f: &File) -> Result<u128> {
         .duration_since(UNIX_EPOCH)?
         .as_nanos())
 }
-struct Name {
-    base: String,
-    terms: BTreeSet<String>,
-}
-impl Name {
-    fn new(path: &str) -> Self {
-        Self {
-            base: path
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default()
-                .to_lowercase(),
-            terms: words(path),
-        }
-    }
-    fn matches(&self, q: &Query) -> bool {
-        if q.terms.is_empty() {
-            return self.base.contains(&q.text.to_lowercase());
-        }
-        q.terms
-            .iter()
-            .all(|t| self.terms.contains(t) || self.base.contains(t))
-    }
-}
 pub struct Share {
     pub offer: Offer,
     entry: Entry,
-    names: Vec<Name>,
+    terms: Vec<String>,
 }
 impl Share {
     pub fn matches(&self, q: &Query) -> bool {
-        if !q.urns.is_empty()
-            && !q
-                .urns
-                .iter()
-                .any(|u| u.eq_ignore_ascii_case(&self.entry.sha1_urn))
-        {
-            return false;
+        if let Some(hash) = q.hash {
+            return self.entry.sha256 == hash;
         }
-        if q.text.is_empty() {
-            return !q.urns.is_empty();
-        }
-        self.names.iter().any(|n| n.matches(q))
+        q.terms
+            .iter()
+            .all(|t| self.terms.iter().any(|w| w.contains(t)))
     }
     pub fn open(&self, root: &Path) -> Result<File> {
         let path = root.join(&self.entry.rel);
@@ -147,7 +115,7 @@ impl Share {
         ensure!(
             path.canonicalize()? == path
                 && timestamp(&f)? == self.entry.mtime_ns
-                && f.metadata()?.len() == u64::from(self.offer.file_size),
+                && f.metadata()?.len() == self.offer.file_size,
             "share changed"
         );
         Ok(f)
@@ -158,6 +126,7 @@ impl Share {
 pub struct Catalog {
     pub files: Vec<Arc<Share>>,
     pub table: Table,
+    by_hash: HashMap<Hash, usize>,
     pub root: PathBuf,
 }
 // Dropping the progress receiver cancels disk I/O, including an in-flight
@@ -222,6 +191,9 @@ impl Scan {
 }
 
 impl Catalog {
+    pub fn lookup(&self, hash: &Hash) -> Option<&Arc<Share>> {
+        self.by_hash.get(hash).map(|&i| &self.files[i])
+    }
     pub fn scan(root: PathBuf, index: PathBuf) -> Result<Self> {
         Self::build(root, index, |_, _, _, _| true)
     }
@@ -281,18 +253,15 @@ impl Catalog {
             let Ok(f) = checked_file(&path, false) else {
                 continue;
             };
-            let Ok(size) = u32::try_from(f.metadata()?.len()) else {
-                continue;
-            };
+            let size = f.metadata()?.len();
             let Ok(mtime_ns) = timestamp(&f) else {
                 continue;
             };
-            let sha1_urn = match cached.get(&rel).filter(|e| {
-                e.size == size
-                    && e.mtime_ns == mtime_ns
-                    && crate::wire::sha1_urn(&e.sha1_urn).as_ref() == Some(&e.sha1_urn)
-            }) {
-                Some(e) => e.sha1_urn.clone(),
+            let sha256 = match cached
+                .get(&rel)
+                .filter(|e| e.size == size && e.mtime_ns == mtime_ns && old.version == 1)
+            {
+                Some(e) => e.sha256,
                 None => match hash_file(f.try_clone()?, |n| {
                     bytes += n as u64;
                     cancelled = !update(done, total, bytes, &catalog);
@@ -300,8 +269,7 @@ impl Catalog {
                     Ok(())
                 }) {
                     Ok(s)
-                        if timestamp(&f).ok() == Some(mtime_ns)
-                            && f.metadata()?.len() == u64::from(size) =>
+                        if timestamp(&f).ok() == Some(mtime_ns) && f.metadata()?.len() == size =>
                     {
                         s
                     }
@@ -309,27 +277,16 @@ impl Catalog {
                     _ => continue,
                 },
             };
-            let mut names = vec![Name::new(&rel.to_string_lossy())];
-            if file_name.to_ascii_lowercase().ends_with(".zip")
-                && let Ok(zip) = zip::ZipArchive::new(f)
-            {
-                names.extend(
-                    zip.file_names()
-                        .take(10000)
-                        .filter(|s| s.len() <= 1024)
-                        .map(Name::new),
-                );
+            let terms = words(&rel.to_string_lossy());
+            for word in &terms {
+                catalog.table.add(word)
             }
-            for name in &names {
-                for word in &name.terms {
-                    catalog.table.add(word)
-                }
-            }
+            catalog.table.set(hash_slot(sha256));
+            catalog.by_hash.insert(sha256, catalog.files.len());
             let offer = Offer {
-                file_index: catalog.files.len() as u32 + 1,
                 file_size: size,
                 file_name: file_name.into(),
-                sha1_urn: Some(sha1_urn.clone()),
+                sha256,
             };
             catalog.files.push(Arc::new(Share {
                 offer,
@@ -337,9 +294,9 @@ impl Catalog {
                     rel,
                     size,
                     mtime_ns,
-                    sha1_urn,
+                    sha256,
                 },
-                names,
+                terms,
             }));
         }
         let mut next = Index {
@@ -364,7 +321,7 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+
     #[test]
     fn interruption_preserves_completed_hashes_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -392,29 +349,21 @@ mod tests {
         assert_eq!(full.files.len(), 3);
     }
     #[test]
-    fn archive_terms_hash_cache_and_changed_files() {
+    fn path_terms_hash_cache_and_changed_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap().join("shared");
         fs::create_dir(&root).unwrap();
-        let path = root.join("album.zip");
-        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
-        zip.start_file(
-            "music/Café Tango.mp3",
-            zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored),
-        )
-        .unwrap();
-        zip.write_all(b"example").unwrap();
-        drop(zip.finish().unwrap());
+        let path = root.join("Café Tango.zip");
+        fs::write(&path, b"example").unwrap();
         let index = dir.path().join("index.json");
         for _ in 0..2 {
             let c = Catalog::scan(root.clone(), index.clone()).unwrap();
             assert_eq!(c.files.len(), 1);
             let q = Query::new("cafe tango").unwrap();
-            assert!(c.table.matches(&q.terms));
+            assert!(c.table.matches(&q.bits));
             assert!(c.files[0].matches(&q));
             let urn = digest(File::open(&path).unwrap()).unwrap();
-            assert!(c.files[0].matches(&Query::new(&urn).unwrap()));
+            assert!(c.files[0].matches(&Query::new(&crate::wire::urn(urn)).unwrap()));
             assert!(!c.files[0].matches(&Query::new("different").unwrap()));
         }
         let c = Catalog::scan(root.clone(), index).unwrap();

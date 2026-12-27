@@ -1,27 +1,61 @@
 use crate::{
     catalog::Catalog,
     downloads::Hit,
+    policy::{self, ROUNDS, TARGET},
     qrp::Table,
     session::publish,
     transport::Key,
-    wire::{self, HIT, Id, MAX_HITS, MAX_HOPS, Offer, QUERY, Query},
+    wire::{self, HIT, Id, MAX_HITS, MAX_HOPS, Offer, Packet, QUERY, Query},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use rand::seq::SliceRandom;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Capacity {
+    pub leaves: u8,
+    pub mesh: u8,
+}
+
+struct Bucket {
+    last: Instant,
+    credits: f64,
+    rate: f64,
+}
+impl Bucket {
+    fn new(rate: f64) -> Self {
+        Self {
+            last: Instant::now(),
+            credits: rate * 4.,
+            rate,
+        }
+    }
+    fn allow(&mut self) -> bool {
+        self.credits =
+            (self.credits + self.last.elapsed().as_secs_f64() * self.rate).min(self.rate * 4.);
+        self.last = Instant::now();
+        if self.credits < 1. {
+            return false;
+        }
+        self.credits -= 1.;
+        true
+    }
+}
 pub struct Peer {
     pub id: u64,
     pub key: Key,
     pub ultra: bool,
     pub outbound: bool,
     pub table: Table,
+    pub capacity: Capacity,
     out: mpsc::Sender<Vec<u8>>,
-    last: Instant,
-    credits: f64,
+    queries: Bucket,
+    updates: Bucket,
 }
 impl Peer {
     pub fn new(
@@ -39,29 +73,19 @@ impl Peer {
             outbound,
             table,
             out,
-            last: Instant::now(),
-            credits: 40.0,
+            capacity: Capacity::default(),
+            queries: Bucket::new(10.),
+            updates: Bucket::new(2.),
         }
     }
-    fn allow(&mut self) -> bool {
-        self.credits = (self.credits + self.last.elapsed().as_secs_f64() * 10.).min(40.);
-        self.last = Instant::now();
-        if self.credits < 1. {
-            return false;
-        }
-        self.credits -= 1.;
-        true
+    pub(crate) fn allow_update(&mut self) -> bool {
+        self.updates.allow()
     }
-    fn send(&self, data: Vec<u8>) {
-        let _ = self.out.try_send(data);
+    pub(crate) fn send(&self, data: Vec<u8>) -> bool {
+        self.out.try_send(data).is_ok()
     }
     pub fn update(&self, t: &Table) -> Result<()> {
-        ensure!(self.out.capacity() >= 2, "slow peer");
-        for frame in publish(t) {
-            self.out
-                .try_send(frame)
-                .map_err(|_| anyhow::anyhow!("peer closed"))?
-        }
+        ensure!(self.send(publish(t)), "slow peer");
         Ok(())
     }
 }
@@ -70,12 +94,26 @@ struct Route {
     created: Instant,
     remaining: usize,
 }
+struct Next {
+    round: usize,
+    at: Instant,
+    max_ttl: u8,
+}
 pub struct Search {
     pub id: Id,
     pub number: u64,
     pub text: String,
     pub status: &'static str,
     pub hits: Vec<Hit>,
+    ids: Vec<Id>,
+    next: Option<Next>,
+}
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Stats {
+    pub sent: u64,
+    pub filtered: u64,
+    pub dropped: u64,
+    pub duplicates: u64,
 }
 pub struct Router {
     pub local: Key,
@@ -85,10 +123,14 @@ pub struct Router {
     pub catalog: Arc<Catalog>,
     pub searches: Vec<Search>,
     pub aggregate: Table,
+    pub stats: Stats,
     routes: HashMap<Id, Route>,
+    order: VecDeque<(Instant, Id)>,
     next_result: u64,
     next_search: u64,
+    forward: Bucket,
 }
+const LIFETIME: Duration = Duration::from_secs(120);
 impl Router {
     pub fn new(local: Key, ultra: bool, catalog: Arc<Catalog>, blocked: HashSet<Key>) -> Self {
         Self {
@@ -100,8 +142,11 @@ impl Router {
             catalog,
             searches: vec![],
             routes: HashMap::new(),
+            order: VecDeque::new(),
             next_result: 1,
             next_search: 1,
+            forward: Bucket::new(200.),
+            stats: Stats::default(),
         }
     }
     pub fn refresh(&mut self) -> Vec<u64> {
@@ -119,30 +164,52 @@ impl Router {
             .map(|p| p.id)
             .collect()
     }
-    fn remember(&mut self, id: Id, from: Option<u64>) {
-        if self.routes.len() >= 8192
-            && let Some(old) = self
-                .routes
-                .iter()
-                .min_by_key(|(_, r)| r.created)
-                .map(|(id, _)| *id)
+    fn evict(&mut self) {
+        if let Some((created, id)) = self.order.pop_front()
+            && self.routes.get(&id).is_some_and(|r| r.created == created)
         {
-            self.routes.remove(&old);
+            self.routes.remove(&id);
         }
+    }
+    fn remember(&mut self, id: Id, from: Option<u64>) {
+        if self.order.len() >= 8192 {
+            self.evict()
+        }
+        let created = Instant::now();
+        self.order.push_back((created, id));
         self.routes.insert(
             id,
             Route {
                 from,
-                created: Instant::now(),
+                created,
                 remaining: 1000,
             },
         );
     }
     pub fn prune(&mut self) {
-        self.routes
-            .retain(|_, r| r.created.elapsed() < Duration::from_secs(120));
-        for s in &mut self.searches {
-            if s.status == "active" && !self.routes.contains_key(&s.id) {
+        while self
+            .order
+            .front()
+            .is_some_and(|(t, _)| t.elapsed() >= LIFETIME)
+        {
+            self.evict()
+        }
+        let now = Instant::now();
+        for i in 0..self.searches.len() {
+            let s = &mut self.searches[i];
+            if s.status != "active" {
+                continue;
+            }
+            if s.hits.len() >= TARGET {
+                s.next = None
+            }
+            if s.next.as_ref().is_some_and(|n| n.at <= now) {
+                let n = s.next.take().unwrap();
+                match Query::new(&s.text) {
+                    Ok(q) => self.launch(i, &q, n.round, n.max_ttl),
+                    Err(_) => s.status = "failed",
+                }
+            } else if s.next.is_none() && !s.ids.iter().any(|id| self.routes.contains_key(id)) {
                 s.status = "complete"
             }
         }
@@ -150,12 +217,13 @@ impl Router {
     pub fn clear(&mut self, n: u64) {
         self.searches.retain(|s| {
             if s.number == n {
-                self.routes.remove(&s.id);
-                false
-            } else {
-                true
+                for id in &s.ids {
+                    self.routes.remove(id);
+                }
+                return false;
             }
-        });
+            true
+        })
     }
     pub fn create(&mut self, text: String) -> (Id, u64) {
         let id = rand::random();
@@ -167,33 +235,51 @@ impl Router {
             text,
             status: "active",
             hits: vec![],
+            ids: vec![id],
+            next: None,
         });
         (id, number)
     }
     pub fn search(&mut self, text: &str, ttl: u8) -> Result<u64> {
         ensure!(!self.peers.is_empty(), "no peers connected");
-        ensure!(
-            (1..=MAX_HOPS).contains(&ttl) && !text.trim().is_empty(),
-            "invalid query"
-        );
+        ensure!((1..=MAX_HOPS).contains(&ttl), "invalid TTL");
         let q = Query::new(text)?;
-        let payload = q.encode()?;
-        let (id, n) = self.create(text.into());
+        let (_, n) = self.create(text.into());
+        self.launch(self.searches.len() - 1, &q, 0, ttl);
+        Ok(n)
+    }
+    fn launch(&mut self, index: usize, q: &Query, round: usize, max_ttl: u8) {
+        let s = &mut self.searches[index];
+        let (ttl, budget) = ROUNDS[round];
+        let id = if round == 0 {
+            s.id
+        } else {
+            let id = rand::random();
+            s.ids.push(id);
+            id
+        };
+        if round + 1 < ROUNDS.len() && ttl < max_ttl {
+            s.next = Some(Next {
+                round: round + 1,
+                at: Instant::now() + Duration::from_secs(1 << round),
+                max_ttl,
+            });
+        }
         self.remember(id, None);
         self.broadcast(
             None,
-            &q,
-            &wire::Packet {
+            q,
+            Packet {
                 id,
                 kind: QUERY,
                 ttl,
                 hops: 0,
-                data: &payload,
+                budget,
+                data: &q.encode(),
             },
         );
-        Ok(n)
     }
-    fn broadcast(&self, from: Option<u64>, q: &Query, p: &wire::Packet<'_>) {
+    fn broadcast(&mut self, from: Option<u64>, q: &Query, p: Packet<'_>) {
         if from.is_some() && !self.ultra {
             return;
         }
@@ -202,112 +288,176 @@ impl Router {
         if hops >= MAX_HOPS {
             return;
         }
+        let ttl = p.ttl - delta;
+        let mut mesh = vec![];
+        let mut leaves = vec![];
         for peer in self.peers.values() {
-            if Some(peer.id) == from {
+            if Some(peer.id) == from || (peer.ultra && ttl == 0) {
                 continue;
             }
-            // Leaves are terminal. Mesh QRP can prune only the final mesh
-            // hop, since it covers one ultrapeer and its attached leaves.
-            let ttl = if peer.ultra { p.ttl - delta } else { 1 };
-            if ttl == 0 {
+            if self.ultra && (!peer.ultra || ttl == 1) && !peer.table.matches(&q.bits) {
+                self.stats.filtered += 1;
                 continue;
             }
-            if self.ultra && (!peer.ultra || ttl == 1) && !peer.table.matches(&q.terms) {
-                continue;
+            if peer.ultra {
+                mesh.push(peer)
+            } else {
+                leaves.push(peer)
             }
-            peer.send(wire::encode(p.id, QUERY, ttl, hops, p.data))
+        }
+        let plan = policy::split(p.budget - u16::from(delta), leaves.len(), mesh.len());
+        let mut rng = rand::rng();
+        mesh.shuffle(&mut rng);
+        leaves.shuffle(&mut rng);
+        let recipients = mesh
+            .into_iter()
+            .zip(plan.mesh)
+            .chain(leaves.into_iter().take(plan.leaves).map(|peer| (peer, 1)));
+        for (peer, budget) in recipients {
+            let packet = Packet {
+                ttl: if peer.ultra { ttl } else { 1 },
+                hops,
+                budget,
+                ..p
+            };
+            if (from.is_none() || self.forward.allow()) && peer.send(packet.encode()) {
+                self.stats.sent += 1;
+            } else {
+                self.stats.dropped += 1
+            }
         }
     }
-    pub fn receive(&mut self, from: u64, bytes: &[u8]) -> Result<Option<String>> {
+    pub fn receive(&mut self, from: u64, bytes: &[u8]) -> Result<Option<crate::Event>> {
         let p = wire::packet(bytes)?;
         let sender = self.peers.get_mut(&from).context("unknown peer")?;
-        match p.kind {
-            QUERY => {
-                if self.routes.contains_key(&p.id) || !sender.allow() {
-                    return Ok(None);
-                }
-                let q = Query::parse(p.data)?;
-                let hits: Vec<_> = self
-                    .catalog
+        if p.kind == QUERY {
+            ensure!(sender.ultra || p.hops == 0, "leaf forwarded query");
+            if self.routes.contains_key(&p.id) {
+                self.stats.duplicates += 1;
+                return Ok(None);
+            }
+            if !sender.queries.allow() {
+                self.stats.dropped += 1;
+                return Ok(None);
+            }
+            let q = Query::parse(p.data)?;
+            let hits: Vec<_> = if let Some(hash) = q.hash {
+                self.catalog
+                    .lookup(&hash)
+                    .map(|s| &s.offer)
+                    .into_iter()
+                    .collect()
+            } else if self.catalog.table.matches(&q.bits) {
+                self.catalog
                     .files
                     .iter()
                     .filter(|s| s.matches(&q))
                     .take(MAX_HITS)
                     .map(|s| &s.offer)
-                    .collect();
-                if !hits.is_empty() {
-                    sender.send(wire::encode(
-                        p.id,
-                        HIT,
-                        p.hops + 1,
-                        0,
-                        &wire::hits(self.local, &hits),
-                    ))
-                }
-                self.remember(p.id, Some(from));
-                self.broadcast(Some(from), &q, &p);
-                Ok(Some(format!("QUERY_RECEIVED p{from} {:?}", q.text)))
-            }
-            HIT => {
-                let Some(route) = self.routes.get_mut(&p.id) else {
-                    return Ok(None);
-                };
-                if route.from == Some(from) || route.created.elapsed() >= Duration::from_secs(120) {
-                    return Ok(None);
-                }
-                let (key, hits) = wire::parse_hits(p.data)?;
-                ensure!(p.hops != 0 || key == sender.key, "invalid source key");
-                ensure!(sender.ultra || p.hops == 0, "leaf forwarded hit");
-                if key == self.local
-                    || self.blocked.contains(&key)
-                    || hits.is_empty()
-                    || hits.len() > route.remaining
-                {
-                    return Ok(None);
-                }
-                route.remaining -= hits.len();
-                if let Some(back) = route.from {
-                    if self.ultra
-                        && p.ttl > 1
-                        && let Some(peer) = self.peers.get(&back)
-                    {
-                        peer.send(wire::encode(p.id, HIT, p.ttl - 1, p.hops + 1, p.data))
+                    .collect()
+            } else {
+                vec![]
+            };
+            if !hits.is_empty() {
+                sender.send(
+                    Packet {
+                        id: p.id,
+                        kind: HIT,
+                        ttl: p.hops + 1,
+                        hops: 0,
+                        budget: 0,
+                        data: &wire::hits(self.local, &hits),
                     }
-                    return Ok(None);
-                }
-                let n = hits.len();
-                self.ingest(p.id, key, format!("p{from}"), p.hops + 1, hits);
-                Ok(Some(format!("QUERY_RESULT {n} from {}", hex::encode(key))))
+                    .encode(),
+                );
             }
-            _ => bail!("unknown descriptor"),
+            self.remember(p.id, Some(from));
+            self.broadcast(Some(from), &q, p);
+            return Ok(Some(crate::Event::QueryReceived {
+                peer: from,
+                text: q.text,
+            }));
         }
+        let Some(route) = self.routes.get_mut(&p.id) else {
+            return Ok(None);
+        };
+        if route.from == Some(from) || route.created.elapsed() >= LIFETIME || route.remaining == 0 {
+            return Ok(None);
+        }
+        let (key, hits) = wire::parse_hits(p.data)?;
+        ensure!(p.hops != 0 || key == sender.key, "invalid source key");
+        ensure!(sender.ultra || p.hops == 0, "leaf forwarded hit");
+        if key == self.local || self.blocked.contains(&key) || hits.len() > route.remaining {
+            return Ok(None);
+        }
+        route.remaining -= hits.len();
+        if let Some(back) = route.from {
+            if self.ultra
+                && p.ttl > 1
+                && let Some(peer) = self.peers.get(&back)
+            {
+                peer.send(
+                    Packet {
+                        ttl: p.ttl - 1,
+                        hops: p.hops + 1,
+                        ..p
+                    }
+                    .encode(),
+                );
+            }
+            return Ok(None);
+        }
+        Ok(self.ingest(p.id, key, format!("p{from}"), p.hops + 1, hits))
     }
-    pub fn ingest(&mut self, id: Id, key: Key, via: String, hops: u8, offers: Vec<Offer>) {
-        if let Some(s) = self
+    pub fn ingest(
+        &mut self,
+        id: Id,
+        key: Key,
+        via: String,
+        hops: u8,
+        offers: Vec<Offer>,
+    ) -> Option<crate::Event> {
+        let s = self
             .searches
             .iter_mut()
-            .find(|s| s.id == id && s.status == "active")
-        {
-            for offer in offers.into_iter().take(1000 - s.hits.len()) {
-                let urns = offer.sha1_urn.clone().into_iter().collect();
-                s.hits.push(Hit {
-                    offer,
-                    public_key: hex::encode(key),
-                    via_peer_key: via.clone(),
-                    query_hops: hops,
-                    query_id_hex: hex::encode(id),
-                    result_no: self.next_result,
-                    urns,
-                });
-                self.next_result += 1;
+            .find(|s| s.ids.contains(&id) && s.status == "active")?;
+        let before = s.hits.len();
+        let public_key = hex::encode(key);
+        for offer in offers {
+            if s.hits.len() >= 1000 {
+                break;
             }
+            if s.hits
+                .iter()
+                .any(|h| h.public_key == public_key && h.offer == offer)
+            {
+                continue;
+            }
+            s.hits.push(Hit {
+                offer,
+                public_key: public_key.clone(),
+                via_peer_key: via.clone(),
+                query_hops: hops,
+                query_id_hex: hex::encode(id),
+                result_no: self.next_result,
+            });
+            self.next_result += 1;
         }
+        let added = s.hits.len() - before;
+        (added > 0).then_some(crate::Event::Results {
+            search: s.number,
+            source: key,
+            added,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn router(ultra: bool) -> Router {
+        Router::new([0; 32], ultra, Arc::default(), HashSet::new())
+    }
     fn add(r: &mut Router, id: u64, ultra: bool, word: &str) -> mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::channel(32);
         let mut table = Table::default();
@@ -316,46 +466,144 @@ mod tests {
             .insert(id, Peer::new(id, [id as u8; 32], ultra, true, table, tx));
         rx
     }
-    #[test]
-    fn last_mesh_hop_uses_aggregate_only() {
-        let mut r = Router::new([0; 32], true, Arc::default(), HashSet::new());
-        let mut left = add(&mut r, 1, true, "cats");
-        let mut right = add(&mut r, 2, true, "dogs");
-        let mut leaf = add(&mut r, 3, false, "dogs");
-        r.search("cats", 1).unwrap();
-        assert!(left.try_recv().is_ok());
-        assert!(right.try_recv().is_err());
-        assert!(leaf.try_recv().is_err());
-        r.search("cats", 2).unwrap();
-        assert!(left.try_recv().is_ok());
-        assert!(right.try_recv().is_ok());
-        assert!(leaf.try_recv().is_err());
-        let frame = wire::encode([4; 16], QUERY, 2, 0, b"\0\0cats\0");
-        r.receive(1, &frame).unwrap();
-        assert!(right.try_recv().is_err());
-        let frame = wire::encode([5; 16], QUERY, 2, 0, b"\0\0dogs\0");
-        r.receive(1, &frame).unwrap();
-        let data = right.try_recv().unwrap();
-        assert_eq!(wire::packet(&data).unwrap().ttl, 1);
-        assert!(leaf.try_recv().is_ok());
-        r.receive(1, &frame).unwrap();
-        assert!(right.try_recv().is_err());
-        r.refresh();
-        assert!(r.aggregate.matches(&crate::qrp::words("dogs")));
-        assert!(!r.aggregate.matches(&crate::qrp::words("cats")));
-        r.peers.remove(&3);
-        r.refresh();
-        assert!(!r.aggregate.matches(&crate::qrp::words("dogs")));
+    fn query(id: u8, ttl: u8, budget: u16) -> Vec<u8> {
+        Packet {
+            kind: QUERY,
+            id: [id; 16],
+            hops: 0,
+            ttl,
+            budget,
+            data: &Query::new("cats").unwrap().encode(),
+        }
+        .encode()
     }
     #[test]
-    fn leaf_never_forwards() {
-        let mut r = Router::new([0; 32], false, Arc::default(), HashSet::new());
-        let _left = add(&mut r, 1, true, "cats");
-        let mut right = add(&mut r, 2, true, "cats");
-        r.receive(1, &wire::encode([5; 16], QUERY, 3, 0, b"\0\0cats\0"))
-            .unwrap();
-        assert!(right.try_recv().is_err());
-        r.search("unrelated", 4).unwrap();
-        assert!(right.try_recv().is_ok());
+    fn terminal_filter_and_duplicate_suppression() {
+        let mut r = router(true);
+        let _sender = add(&mut r, 1, false, "birds");
+        let mut match_mesh = add(&mut r, 2, true, "cats");
+        let mut miss_mesh = add(&mut r, 3, true, "dogs");
+        let mut leaf = add(&mut r, 4, false, "cats");
+        r.receive(1, &query(1, 2, 12)).unwrap();
+        assert!(match_mesh.try_recv().is_ok());
+        assert!(miss_mesh.try_recv().is_err());
+        assert!(leaf.try_recv().is_ok());
+        r.receive(1, &query(1, 2, 12)).unwrap();
+        assert!(leaf.try_recv().is_err());
+        r.receive(1, &query(2, 3, 12)).unwrap();
+        assert!(miss_mesh.try_recv().is_ok());
+        r.refresh();
+        assert!(r.aggregate.matches(&Query::new("cats").unwrap().bits));
+        assert!(!r.aggregate.matches(&Query::new("dogs").unwrap().bits));
+        r.peers.remove(&4);
+        r.refresh();
+        assert!(!r.aggregate.matches(&Query::new("cats").unwrap().bits));
+    }
+    #[test]
+    fn terminal_leaves_and_exhausted_budgets() {
+        let mut r = router(false);
+        let _sender = add(&mut r, 1, true, "cats");
+        let mut rx = add(&mut r, 2, true, "cats");
+        r.receive(1, &query(1, 3, 16)).unwrap();
+        assert!(rx.try_recv().is_err());
+        r.ultra = true;
+        r.receive(1, &query(2, 3, 1)).unwrap();
+        assert!(rx.try_recv().is_err());
+        let mut peers: Vec<_> = (3..143)
+            .map(|id| add(&mut r, id, id < 43, "cats"))
+            .collect();
+        peers.push(rx);
+        r.receive(1, &query(3, 3, 64)).unwrap();
+        let mut used = 1;
+        let mut mesh = 0;
+        for rx in &mut peers {
+            if let Ok(data) = rx.try_recv() {
+                let p = wire::packet(&data).unwrap();
+                used += p.budget;
+                mesh += usize::from(p.ttl == 2);
+                assert_eq!(p.hops, 1)
+            }
+        }
+        assert_eq!(used, 64);
+        assert_eq!(mesh, policy::MESH_FANOUT);
+    }
+    #[test]
+    fn expansion_stops_on_enough_unique_results_or_clear() {
+        let mut r = router(false);
+        let mut rx = add(&mut r, 1, true, "cats");
+        let n = r.search("cats", 3).unwrap();
+        let first = rx.try_recv().unwrap();
+        let p = wire::packet(&first).unwrap();
+        assert_eq!((p.ttl, p.budget), (1, 16));
+        r.searches[0].next.as_mut().unwrap().at = Instant::now();
+        r.prune();
+        let second = rx.try_recv().unwrap();
+        let q = wire::packet(&second).unwrap();
+        assert_ne!(q.id, p.id);
+        assert_eq!((q.ttl, q.budget), (2, 64));
+        let offers: Vec<_> = (0..TARGET)
+            .map(|i| Offer {
+                file_name: format!("cats-{i}"),
+                file_size: 99,
+                sha256: [i as u8; 32],
+            })
+            .collect();
+        for id in [p.id, q.id] {
+            r.ingest(id, [1; 32], String::new(), 1, offers.clone());
+        }
+        assert_eq!(r.searches[0].hits.len(), TARGET);
+        r.searches[0].next.as_mut().unwrap().at = Instant::now();
+        r.prune();
+        assert!(rx.try_recv().is_err());
+        r.clear(n);
+        assert!(r.routes.is_empty());
+        let n = r.search("cats", 3).unwrap();
+        r.clear(n);
+        r.prune();
+        assert_eq!(rx.len(), 1)
+    }
+
+    #[test]
+    fn real_router_tree_respects_the_combined_limit() {
+        // A fully saturated tree has no filtering or overlapping paths to
+        // hide budget multiplication. Each delivery gets a fresh router.
+        let mut origin = router(false);
+        let mut parents: Vec<_> = (1..=3)
+            .map(|id| add(&mut origin, id, true, "cats"))
+            .collect();
+        origin.search("cats", 3).unwrap();
+        let mut sent = 0;
+        for (round, (_, limit)) in ROUNDS.iter().enumerate() {
+            if round > 0 {
+                origin.searches[0].next.as_mut().unwrap().at = Instant::now();
+                origin.prune();
+            }
+            let mut pending = VecDeque::new();
+            for parent in &mut parents {
+                pending.push_back(parent.try_recv().unwrap())
+            }
+            let mut used = pending.len();
+            while let Some(frame) = pending.pop_front() {
+                let mut hub = router(true);
+                let _sender = add(&mut hub, 1, true, "cats");
+                let children: Vec<_> = (2..=141)
+                    .map(|id| add(&mut hub, id, id < 42, "cats"))
+                    .collect();
+                hub.receive(1, &frame).unwrap();
+                for (i, mut child) in children.into_iter().enumerate() {
+                    if let Ok(frame) = child.try_recv() {
+                        used += 1;
+                        if i < 40 {
+                            pending.push_back(frame)
+                        } else {
+                            assert_eq!(wire::packet(&frame).unwrap().budget, 1)
+                        }
+                    }
+                }
+                assert!(used <= usize::from(*limit));
+            }
+            sent += used;
+        }
+        assert_eq!(sent, 336);
     }
 }

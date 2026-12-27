@@ -1,13 +1,16 @@
 use crate::{
+    Event,
     catalog::{Catalog, Scan},
     config::{Mode, Profile, key},
     downloads::Queue,
-    http,
-    routing::{Peer, Router},
-    session::{Event, Session},
+    overlay::{Election, capacity},
+    routing::{Capacity, Peer, Router},
+    session::{Event as SessionEvent, Session},
+    transfer,
     transport::{Connection, Key, Transport},
 };
 use anyhow::{Context, Result, ensure};
+use rand::seq::{IteratorRandom, SliceRandom};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -18,6 +21,7 @@ struct Link {
     key: Key,
     outbound: bool,
     task: JoinHandle<()>,
+    ultra: bool,
 }
 impl Drop for Link {
     fn drop(&mut self) {
@@ -32,12 +36,19 @@ pub struct Node {
     links: HashMap<u64, Link>,
     next: u64,
     incoming: mpsc::Receiver<Connection>,
-    tx: mpsc::Sender<(u64, Event)>,
-    events: mpsc::Receiver<(u64, Event)>,
+    tx: mpsc::Sender<(u64, SessionEvent)>,
+    events: mpsc::Receiver<(u64, SessionEvent)>,
     discovery: Option<JoinHandle<Result<Vec<Key>>>>,
     refresh: Instant,
     scan: Option<Scan>,
     rescan: Instant,
+    dirty: bool,
+    publish_at: Instant,
+    advertised: Capacity,
+    election: Election,
+    discovered: bool,
+    retire: bool,
+    rotate_at: Instant,
 }
 impl Node {
     pub async fn start(profile: Profile) -> Result<Self> {
@@ -45,7 +56,7 @@ impl Node {
         let queue = Queue::open(profile.jobs())?;
         let scan = Scan::start(
             profile.shared.clone(),
-            profile.data.join("share-index.json"),
+            profile.data.join(crate::config::INDEX_FILE),
             true,
         );
         let (net, incoming) = Transport::start(
@@ -80,6 +91,13 @@ impl Node {
             refresh: Instant::now(),
             scan: Some(scan),
             rescan: Instant::now(),
+            dirty: false,
+            publish_at: Instant::now(),
+            advertised: Capacity::default(),
+            election: Election::default(),
+            discovered: false,
+            retire: false,
+            rotate_at: Instant::now(),
         };
         node.discover();
         Ok(node)
@@ -87,13 +105,37 @@ impl Node {
     fn discover(&mut self) {
         let net = self.net.clone();
         let ultra = self.router.ultra;
-        self.discovery = Some(tokio::spawn(async move { net.discover(ultra).await }));
-        let peers = self.profile.doc.state.peers.clone();
-        for s in peers {
-            if let Ok(k) = key(&s) {
-                self.dial(k)
+        let lookup = capacity(&self.router, self.profile.cfg()).mesh > 0;
+        let retire = std::mem::take(&mut self.retire);
+        self.discovery = Some(tokio::spawn(async move {
+            if retire {
+                net.retire().await
+            }
+            net.refresh(ultra, lookup).await
+        }));
+        if lookup && !self.discovered {
+            let state = &self.profile.doc.state;
+            let mut recent = state.recent.clone();
+            recent.shuffle(&mut rand::rng());
+            for s in state.peers.clone().into_iter().chain(recent) {
+                if let Ok(k) = key(&s) {
+                    self.dial(k)
+                }
             }
         }
+    }
+    fn change_role(&mut self, ultra: bool) {
+        // Renegotiate search sessions. Leave direct uploads and downloads alive.
+        for id in self.router.peers.keys() {
+            self.links.remove(id);
+        }
+        self.router.peers.clear();
+        self.router.ultra = ultra;
+        self.dirty = true;
+        self.retire = !ultra;
+        self.election = Election::default();
+        self.discovered = false;
+        self.discover();
     }
     pub fn resolve(&self, s: &str) -> Result<Key> {
         if let Some(id) = s.strip_prefix('p') {
@@ -106,7 +148,7 @@ impl Node {
         }
         key(s)
     }
-    fn allowed(&self, k: Key) -> bool {
+    pub(crate) fn allowed(&self, k: Key) -> bool {
         k != self.net.key() && !self.router.blocked.contains(&k)
     }
     fn dial(&mut self, k: Key) {
@@ -135,11 +177,27 @@ impl Node {
         }
         let id = self.next;
         self.next += 1;
+        // Advertise at most one connected ultrapeer. Only a successful
+        // independent handshake puts a referral in the reconnect cache.
+        let hint = if self.router.ultra {
+            self.router
+                .peers
+                .values()
+                .filter(|p| p.ultra && p.key != k && p.capacity.leaves > 0)
+                .choose(&mut rand::rng())
+                .map(|p| p.key)
+        } else {
+            None
+        };
         let session = Session {
+            hint,
             id,
             local: self.net.key(),
             ultra: self.router.ultra,
             advertised: self.router.aggregate.clone(),
+            capacity: capacity(&self.router, cfg),
+            rotate: Instant::now() >= self.rotate_at
+                && crate::overlay::replacement(&self.router, cfg).is_some(),
             cfg: cfg.clone(),
             tx: self.tx.clone(),
         };
@@ -148,6 +206,7 @@ impl Node {
             Link {
                 key: k,
                 outbound: incoming.is_none(),
+                ultra: self.router.ultra,
                 task: tokio::spawn(session.run(
                     incoming,
                     self.net.clone(),
@@ -158,15 +217,29 @@ impl Node {
         );
     }
     fn refresh_tables(&mut self) {
+        if !self.dirty || Instant::now() < self.publish_at {
+            return;
+        }
+        self.dirty = false;
+        self.publish_at = Instant::now() + Duration::from_secs(1);
         for id in self.router.refresh() {
-            self.links.remove(&id);
-            self.router.peers.remove(&id);
+            self.drop_link(id);
+        }
+        let cap = capacity(&self.router, self.profile.cfg());
+        if self.router.ultra && self.advertised != cap {
+            self.advertised = cap;
+            for p in self.router.peers.values() {
+                p.send(crate::session::hello(true, cap).to_vec());
+            }
         }
     }
     fn drop_link(&mut self, id: u64) {
         self.links.remove(&id);
-        if self.router.peers.remove(&id).is_some_and(|p| !p.ultra) {
-            self.refresh_tables()
+        if self.router.peers.remove(&id).is_some() {
+            self.refresh = self
+                .refresh
+                .min(Instant::now() + Duration::from_secs(rand::random_range(2..=8)));
+            self.dirty = true
         }
     }
     fn admit(&mut self, p: Peer) -> Result<()> {
@@ -176,6 +249,15 @@ impl Node {
                 "duplicate connection"
             );
             self.drop_link(old.id);
+        }
+        if p.ultra
+            && !p.outbound
+            && p.capacity.mesh > 0
+            && Instant::now() >= self.rotate_at
+            && let Some(id) = crate::overlay::replacement(&self.router, self.profile.cfg())
+        {
+            self.drop_link(id);
+            self.rotate_at = Instant::now() + Duration::from_secs(rand::random_range(60..=180));
         }
         let cfg = self.profile.cfg();
         let limit = if p.ultra {
@@ -196,51 +278,73 @@ impl Node {
         );
 
         self.router.peers.insert(p.id, p);
-        self.refresh_tables();
+        self.dirty = true;
         Ok(())
     }
-    fn event(&mut self, id: u64, event: Event) -> Result<Option<String>> {
+    fn event(&mut self, id: u64, event: SessionEvent) -> Result<Option<Event>> {
         let Some(link) = self.links.get(&id) else {
             return Ok(None);
         };
         let k = link.key;
         match event {
-            Event::Open {
+            SessionEvent::Open {
                 ultra,
                 out,
                 table,
                 published,
+                capacity,
+                hint,
             } => {
-                let p = Peer::new(id, k, ultra, link.outbound, table, out);
+                ensure!(link.ultra == self.router.ultra, "role changed");
+                let mut p = Peer::new(id, k, ultra, link.outbound, table, out);
+                p.capacity = capacity;
                 if ultra && published != self.router.aggregate {
                     p.update(&self.router.aggregate)?;
                 }
                 self.admit(p)?;
-                Ok(Some(format!("PEER_CONNECTED p{id} {}", hex::encode(k))))
+                if ultra {
+                    let recent = &mut self.profile.doc.state.recent;
+                    let encoded = hex::encode(k);
+                    recent.retain(|x| x != &encoded);
+                    recent.insert(0, encoded);
+                    recent.truncate(32);
+                    if let Some(candidate) = hint {
+                        self.dial(candidate)
+                    }
+                }
+                Ok(Some(Event::PeerConnected { id, key: k }))
             }
-            Event::Closed(error) => {
+            SessionEvent::Closed(error) => {
                 let ready = self.router.peers.contains_key(&id);
                 let outbound = link.outbound;
                 self.drop_link(id);
                 Ok(if ready {
-                    Some(format!("PEER_DROPPED p{id}"))
+                    Some(Event::PeerDropped { id, reason: error })
                 } else if outbound {
-                    error.map(|e| format!("CONNECT_FAILED {} {e}", hex::encode(k)))
+                    error.map(|reason| Event::ConnectFailed { key: k, reason })
                 } else {
                     None
                 })
             }
-            Event::Table(table) => {
+            SessionEvent::Table(table) => {
                 if let Some(p) = self.router.peers.get_mut(&id) {
+                    ensure!(p.allow_update(), "too many updates");
                     p.table = table;
-                    self.refresh_tables()
+                    self.dirty |= !p.ultra;
                 }
                 Ok(None)
             }
-            Event::Packet(bytes) => self.router.receive(id, &bytes),
+            SessionEvent::Capacity(cap) => {
+                if let Some(p) = self.router.peers.get_mut(&id) {
+                    ensure!(p.allow_update(), "too many updates");
+                    p.capacity = cap;
+                }
+                Ok(None)
+            }
+            SessionEvent::Packet(bytes) => self.router.receive(id, &bytes),
         }
     }
-    fn sessions(&mut self) -> Vec<String> {
+    fn sessions(&mut self) -> Vec<Event> {
         let mut messages = vec![];
         while let Ok(c) = self.incoming.try_recv() {
             self.attach(c.remote_public_key, Some(c))
@@ -253,7 +357,10 @@ impl Node {
                 Ok(Some(s)) => messages.push(s),
                 Err(e) => {
                     self.drop_link(id);
-                    messages.push(format!("PEER_DROPPED p{id} {e}"))
+                    messages.push(Event::PeerDropped {
+                        id,
+                        reason: Some(e.to_string()),
+                    })
                 }
                 _ => {}
             }
@@ -261,40 +368,82 @@ impl Node {
         messages
     }
     pub async fn tick(&mut self) -> Result<Vec<String>> {
+        Ok(self
+            .tick_events()
+            .await?
+            .into_iter()
+            .map(|event| event.to_string())
+            .collect())
+    }
+    pub async fn tick_events(&mut self) -> Result<Vec<Event>> {
         let mut messages = self.sessions();
+        let mut bootstrap = false;
         if self.discovery.as_ref().is_some_and(|h| h.is_finished()) {
             let result = self.discovery.take().unwrap().await?;
-            self.refresh = Instant::now() + Duration::from_secs(60);
+            let healthy = capacity(&self.router, self.profile.cfg()).mesh == 0;
+            self.refresh = Instant::now()
+                + Duration::from_secs(if healthy {
+                    rand::random_range(180..=240)
+                } else if self.router.peers.is_empty() {
+                    rand::random_range(5..=10)
+                } else {
+                    rand::random_range(45..=75)
+                });
             match result {
-                Ok(keys) => {
-                    if !self.router.ultra
-                        && self.profile.cfg().mode == Mode::Auto
-                        && keys.iter().all(|k| !self.allowed(*k))
+                Ok(mut keys) => {
+                    let empty = keys.iter().all(|k| !self.allowed(*k));
+                    self.discovered = true;
+                    if !healthy {
+                        keys.extend(
+                            self.profile
+                                .doc
+                                .state
+                                .peers
+                                .iter()
+                                .filter_map(|s| key(s).ok()),
+                        );
+                        keys.sort_unstable();
+                        keys.dedup();
+                        keys.shuffle(&mut rand::rng());
+                        for k in keys {
+                            self.dial(k)
+                        }
+                    }
+                    bootstrap = empty
                         && self.router.peers.is_empty()
-                        && !self.links.values().any(|l| l.outbound)
-                    {
-                        self.router.ultra = true;
-                        self.discover();
-                        messages.push("ROLE ultrapeer".into());
-                    }
-                    for k in keys {
-                        self.dial(k)
-                    }
+                        && !self.links.values().any(|l| l.outbound);
                 }
-                Err(e) => messages.push(format!("DISCOVERY_ERROR {e}")),
+                Err(e) => messages.push(Event::DiscoveryError(e.to_string())),
             }
+        }
+        if self.profile.cfg().mode == Mode::Auto
+            && self.discovered
+            && self.discovery.is_none()
+            && self.election.change_due(
+                &self.router,
+                Instant::now(),
+                bootstrap,
+                crate::memory::available,
+            )
+        {
+            self.change_role(!self.router.ultra);
+            messages.push(Event::RoleChanged {
+                ultra: self.router.ultra,
+            });
         }
         if self.discovery.is_none() && Instant::now() >= self.refresh {
             self.discover()
         }
         if let Some(preview) = self.scan.as_mut().and_then(Scan::preview) {
             self.router.catalog = preview;
-            self.refresh_tables();
+            self.dirty = true;
         }
         if self.scan.as_ref().is_some_and(|s| s.task.is_finished()) {
             match self.finish_scan().await {
-                Ok(()) => {}
-                Err(e) => messages.push(format!("SCAN_ERROR {e}")),
+                Ok(()) => messages.push(Event::ScanComplete {
+                    files: self.router.catalog.files.len(),
+                }),
+                Err(e) => messages.push(Event::ScanError(e.to_string())),
             }
         }
         if self.scan.is_none()
@@ -302,10 +451,9 @@ impl Node {
         {
             self.request_scan()
         }
+        self.refresh_tables();
         self.router.prune();
-        for change in self.queue.tick(&self.profile, &self.net).await? {
-            messages.push(format!("DOWNLOAD {change}"))
-        }
+        messages.extend(self.queue.tick(&self.profile, &self.net).await?);
         Ok(messages)
     }
     pub fn scan_progress(&self) -> Option<String> {
@@ -315,7 +463,7 @@ impl Node {
         if self.scan.is_none() {
             self.scan = Some(Scan::start(
                 self.profile.shared.clone(),
-                self.profile.data.join("share-index.json"),
+                self.profile.data.join(crate::config::INDEX_FILE),
                 false,
             ));
         }
@@ -326,7 +474,7 @@ impl Node {
         self.scan = None;
         let catalog = result??;
         self.router.catalog = Arc::new(catalog);
-        self.refresh_tables();
+        self.dirty = true;
         Ok(())
     }
     pub async fn rescan(&mut self) -> Result<()> {
@@ -355,9 +503,14 @@ impl Node {
                 .state
                 .peers
                 .retain(|s| s != &hex::encode(k));
+            self.profile
+                .doc
+                .state
+                .recent
+                .retain(|s| s != &hex::encode(k));
             self.links.retain(|_, l| l.key != k);
             self.router.peers.retain(|_, p| p.key != k);
-            self.refresh_tables();
+            self.dirty = true;
             self.queue.stop(Some(&hex::encode(k))).await?;
         } else {
             self.router.blocked.remove(&k);
@@ -366,29 +519,44 @@ impl Node {
             self.router.blocked.iter().map(hex::encode).collect();
         self.profile.save()
     }
-    pub async fn browse(&mut self, k: Key) -> Result<u64> {
+    pub(crate) fn browse_request(
+        &self,
+        k: Key,
+    ) -> Result<impl Future<Output = Result<Vec<crate::Offer>>> + Send + use<>> {
         ensure!(self.allowed(k), "self or blocked key");
-        let s = hex::encode(k);
-        let (id, n) = self.router.create(format!("browse {s}"));
-        // Continue accepting incoming requests if two peers browse each other.
         let net = self.net.clone();
         let cfg = self.profile.cfg().clone();
-        let fetch = http::browse(&net, &cfg, k);
+        Ok(async move { transfer::browse(&net, &cfg, k).await })
+    }
+    pub(crate) fn finish_browse(
+        &mut self,
+        k: Key,
+        result: Result<Vec<crate::Offer>>,
+    ) -> Result<u64> {
+        ensure!(self.allowed(k), "blocked key");
+        let s = hex::encode(k);
+        let (id, n) = self.router.create(format!("browse {s}"));
+        match result {
+            Ok(offers) => {
+                self.router.ingest(id, k, s, 1, offers);
+                self.router.searches.last_mut().unwrap().status = "complete";
+                Ok(n)
+            }
+            Err(error) => {
+                self.router.searches.last_mut().unwrap().status = "failed";
+                Err(error)
+            }
+        }
+    }
+    pub async fn browse(&mut self, k: Key) -> Result<u64> {
+        let fetch = self.browse_request(k)?;
         tokio::pin!(fetch);
         let mut timer = tokio::time::interval(Duration::from_millis(25));
-        let result = loop {
+        loop {
             tokio::select! {
-                result=&mut fetch=>break result,
-                _=timer.tick()=>{self.sessions();}
+                result = &mut fetch => return self.finish_browse(k, result),
+                _ = timer.tick() => { self.sessions(); }
             }
-        };
-        if let Ok(offers) = result {
-            self.router.ingest(id, k, s, 1, offers);
-            self.router.searches.last_mut().unwrap().status = "complete";
-            Ok(n)
-        } else {
-            self.router.searches.last_mut().unwrap().status = "failed";
-            Err(result.unwrap_err())
         }
     }
     pub async fn stop(&mut self) -> Result<()> {
@@ -400,9 +568,9 @@ impl Node {
         if let Some(t) = self.discovery.take() {
             t.abort()
         }
-        self.queue.stop(None).await?;
-        self.profile.save()?;
+        let queue = self.queue.stop(None).await;
+        let profile = self.profile.save();
         self.net.stop().await;
-        Ok(())
+        queue.and(profile)
     }
 }

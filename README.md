@@ -1,14 +1,12 @@
 # Hypertella
 
+Hypertella is a peer-to-peer file sharing client for Windows, macOS and Linux. Search by filename or SHA-256, browse a peer’s shared files and resume interrupted downloads. Use the [command line](CLI.md) or [embed the Rust library](LIBRARY.md) in your own application.
+
 ![Remember Gnutella? Well it's back, in HyperDHT form!](docs/pog.jpg)
-
-Hypertella is a command-line file sharing client for Windows, macOS, and Linux. Search by filename or SHA-1 URN, browse a peer’s collection, and resume downloads across restarts.
-
-It’s a fork of [Gnutonium](https://github.com/gnutonium/Gnutonium) that runs a subset of Gnutella over [HyperDHT](https://github.com/holepunchto/hyperdht). Hypertella peers form their own network. Classic Gnutella clients can’t join it.
 
 ## Download
 
-Choose your operating system and processor. Windows and Linux downloads are single executables. The macOS archives preserve executable permissions. No Rust installation is required.
+Choose a build for your operating system and processor. The links point to the latest published release. Windows and Linux builds are single executables. Extract the macOS archive before running the client.
 
 | System | Intel or AMD (x64) | ARM64 |
 | --- | --- | --- |
@@ -22,37 +20,27 @@ Choose your operating system and processor. Windows and Linux downloads are sing
 
 [Release notes](https://github.com/gnutonium/hypertella/releases/latest) · [SHA-256 checksums](https://github.com/gnutonium/hypertella/releases/latest/download/SHA256SUMS) · [Build from source](CONTRIBUTING.md)
 
-## Run it
+## Start sharing
 
-**Windows** — Save the EXE in a fresh folder and open PowerShell there. Run `.\hypertella-windows-x64.exe init` or `.\hypertella-windows-arm64.exe init`. You can rename the file to `hypertella.exe` for a shorter command.
+Save the executable in a new folder and open a terminal there. Run `init` once to create a profile and folders without connecting to the network.
 
-**Linux** — Save the binary in a fresh directory and open a terminal there. For ARM64, replace `x64` with `arm64` in both commands.
+| System | Create the profile | Start the client |
+| --- | --- | --- |
+| Windows (PowerShell) | `.\hypertella-windows-x64.exe init` | `.\hypertella-windows-x64.exe` |
+| Linux | `chmod +x hypertella-linux-x64` then `./hypertella-linux-x64 init` | `./hypertella-linux-x64` |
+| macOS | `./hypertella init` | `./hypertella` |
 
-```sh
-chmod +x hypertella-linux-x64
-./hypertella-linux-x64 init
-```
+For Windows or Linux on ARM64, replace `x64` with `arm64`.
 
-**macOS** — Extract the archive into a fresh folder, open a terminal there and run `./hypertella init`.
+**Check the shared folder before starting the client.** Hypertella shares the contents of `downloads/`, including completed downloads. Leave it empty to start with no files, or put a file there to share it. To choose a different folder, edit `config.downloadsDir` in `hypertella.json`. Keep the profile private because it contains your identity seed.
 
-The client keeps its profile in the current directory by default. Use `--config` to choose another location.
+Start the client using the last column above. At the `hy>` prompt, type `status` to check indexing progress, `shares` to see what others can find and `peers` to see who’s connected.
 
-## Choose what to share
+## Find and download a file
 
-**Everything in the downloads folder is shared, including completed downloads.** Open `hypertella.json` to change `config.downloadsDir` before connecting. Keep this file private. Its seed controls your identity.
+Once a peer connects, type `search linux iso`. Wait a few seconds, then type `results`. Searches expand in rounds and sample only part of the network. Run `results` again for late replies, or repeat the search to reach different peers.
 
-Put a file in `downloads/`, then run the same command without `init`. You can search while the folder is indexed. Type `status` to see progress or `shares` to list indexed files. Use `rescan` after adding or removing files, or wait for the next scan.
-
-## Find a file
-
-Type `peers` at the prompt. Once you have a connection, start a search and give peers a few seconds to reply.
-
-```text
-search linux iso
-results
-```
-
-If result 1 looks promising, inspect it and queue the download.
+Use the number beside a result to inspect it and start a download. For example, if you want result 1, enter these commands at the prompt.
 
 ```text
 info 1
@@ -60,14 +48,18 @@ download 1
 downloads
 ```
 
-Use `pause d1` and `resume d1` to manage the first download. Run `hypertella status` in a second terminal to watch progress. Type `quit` at the main prompt to save and exit.
+Each download gets its own ID. For a job named `d1`, use `pause d1` and `resume d1`. Type `help` for more commands or `quit` to save and exit.
 
-## Try it with a friend
+## Connect to a friend
 
-If the network is quiet, one of you can set `config.mode` to `"ultra"` before starting. Run `status` at that client’s prompt and share the **public key**. The other person can use `connect <key>`, then `peers` and `browse p1` with the peer ID shown. Run `results` to see their files.
+If neither client finds peers, set `config.mode` to `"ultra"` on one computer while its client is stopped. Start it again, type `status` and send your friend the public key shown on the `key` line. Your friend can then run `connect <key>`, replacing `<key>` with the 64 hexadecimal digits of your public key.
 
-To try both sides on one machine, start two clients with different profiles, such as `hypertella --config alice/hypertella.json` and `hypertella --config bob/hypertella.json`.
+Once connected, your friend can type `peers`, look up your peer ID and use it with `browse`. For example, if your ID is `p1`, your friend can run `browse p1` followed by `results`.
 
-HyperDHT discovers ultrapeers and opens encrypted streams using public keys. Ultrapeers route searches and use query routing tables to spare leaves unrelated traffic. File transfers go directly to the source over HTTP/1.1. Peers can see the queries they receive and the files you share.
+## How the network works
 
-[Commands and settings](CLI.md) · [Protocol](DEVELOPER.md) · [Building and testing](CONTRIBUTING.md) · [GPL v3](LICENSE)
+Hypertella is a fork of [Gnutonium](https://github.com/gnutonium/Gnutonium). It uses [HyperDHT](https://github.com/holepunchto/hyperdht) to find peers and open encrypted connections. Each client keeps its own file catalog. Ultrapeers use compact summaries to route searches to leaves that may have a match. Downloads go directly to the source.
+
+Peers can read the searches they receive. Anyone who can connect to your client can request a listing of shared files. Use a dedicated folder for files you intend to make public.
+
+[Commands and settings](CLI.md) · [Rust library](LIBRARY.md) · [Protocol](DEVELOPER.md) · [Building and testing](CONTRIBUTING.md) · [GPL v3](LICENSE)

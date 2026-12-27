@@ -4,24 +4,26 @@
 
 ## Start Hypertella
 
-Run `hypertella` in the directory where you want to keep your profile. Use `init` to create a config without connecting, `status` for the second-terminal monitor, or `run` for the interactive client. Add `--config path/to/hypertella.json` to select a profile. Use `--help` for startup options.
+The examples use `hypertella` as the executable name. Substitute the path to your download, such as `./hypertella-linux-x64`. Run it in the directory where you want to keep your profile. Use `init` to create a config without connecting, `status` for the download monitor, or `run` for the interactive client. Add `--config path/to/hypertella.json` to select a profile. Use `--help` for startup options.
 
 **Hypertella shares the downloads folder by default.** Check its contents before connecting.
 
 ## Find files
 
-Type these commands at the Hypertella prompt. Press **Tab** for suggestions, including the IDs you can use. Type `help` for a command list.
+Type these commands at the Hypertella prompt. Press **Enter** to run a command. Type `help` for a command list.
 
-| Command            | What you get                                                    |
-| ------------------ | --------------------------------------------------------------- |
+| Command | What you get |
+| --- | --- |
 | `search linux iso` | A new search, such as `q1`. You can also use `query linux iso`. |
-| `queries`          | Open searches and how many matches each has.                    |
-| `results`          | Files grouped by search, with a number beside each file.        |
-| `results q1`       | Just the files from search `q1`.                                |
-| `info 2`           | The size, source and other details of result 2.                 |
-| `magnet 2`         | A magnet link for result 2.                                     |
-| `clear q1`         | Close search `q1` and remove its results.                       |
-| `clear`            | Close all searches. Downloads keep running.                     |
+| `queries` | Open searches and how many matches each has. |
+| `results` | Files grouped by search, with a number beside each file. |
+| `results q1` | Just the files from search `q1`. |
+| `info 2` | The size, source and other details of result 2. |
+| `magnet 2` | A magnet link for result 2. |
+| `clear q1` | Close search `q1` and remove its results. |
+| `clear` | Close all searches. Downloads keep running. |
+
+Search by words or by a complete `urn:sha256:<64 hex digits>`. The `shares` and `info` commands display these identifiers. Word searches match parts of words in filenames and folder names. Every search term must match the same relative path. For example, `search cafe tan` matches `Café/Tango.mp3`. A search starts nearby and expands after roughly one and three seconds if fewer than ten results have arrived. It samples the network, so repeating a rare search may find different sources. `clear q1` cancels later rounds.
 
 If you have no peers yet, wait for a connection and repeat your search. Once you see a search ID, you can run `results` again as more replies arrive.
 
@@ -39,15 +41,15 @@ To browse someone you're already connected to, type `peers` and use an ID from t
 
 Use the **result number** to start a download. Hypertella gives the download its own **ID** so you can manage it even after you close the search.
 
-| Command          | What it does                                                      |
-| ---------------- | ----------------------------------------------------------------- |
-| `download 2`     | Queue result 2.                                                   |
-| `downloads`      | List downloads with their IDs, progress and status.               |
-| `info d1`        | Show the save location, sources and any errors for download `d1`. |
-| `pause d1`       | Stop temporarily and keep the partial file.                       |
-| `resume d1`      | Continue a paused download or retry a failed one.                 |
-| `clear complete` | Remove finished downloads from the list and keep the files.       |
-| `remove d1`      | Remove the download and delete its incomplete file, if any.       |
+| Command | What it does |
+| --- | --- |
+| `download 2` | Queue result 2. |
+| `downloads` | List downloads with their IDs, progress and status. |
+| `info d1` | Show the save location, sources and any errors for download `d1`. |
+| `pause d1` | Stop temporarily and keep the partial file. |
+| `resume d1` | Continue a paused download or retry a failed one. |
+| `clear complete` | Remove finished downloads from the list and keep the files. |
+| `remove d1` | Remove the download and delete its incomplete file, if any. |
 
 **Removing a download deletes unfinished work immediately.** Use `pause` if you want to continue later. `clear d1` does the same thing as `remove d1`.
 
@@ -59,19 +61,19 @@ Finished files normally go in `downloads`. To pick a different name or folder fo
 download 2 "Images/Linux desktop.iso"
 ```
 
-Relative paths start in the directory where you launched Hypertella. On Windows, use forward slashes in paths at the prompt. Choose a new filename unless you're resuming the same file. Hypertella accepts an existing file only if it’s a regular file with a single link, smaller than the expected download and unused by other jobs. Removing the unfinished job deletes that partial file.
+Relative paths start in the directory where you launched Hypertella. Choose a new filename unless you're resuming the same file. Hypertella accepts an existing file only if it’s a regular file with a single link, smaller than the expected download and unused by other jobs. **Removing the unfinished job deletes that file.** If verification fails, resuming deletes it and starts the download from scratch.
 
 ### Work with several items at once
 
 Choose individual files with commas or a range with a dash. For searches and downloads, include the letter at both ends of the range.
 
-| Example                   | What it does                                |
-| ------------------------- | ------------------------------------------- |
-| `download 1,3-5`          | Download results 1, 3, 4 and 5.             |
-| `results q1,q3`           | Show two searches together.                 |
-| `pause d1-d3`             | Pause downloads d1 through d3.              |
+| Example | What it does |
+| --- | --- |
+| `download 1,3-5` | Download results 1, 3, 4 and 5. |
+| `results q1,q3` | Show two searches together. |
+| `pause d1-d3` | Pause downloads d1 through d3. |
 | `downloads active,queued` | List files in progress or waiting to start. |
-| `resume paused`           | Continue every paused download.             |
+| `resume paused` | Continue every paused download. |
 
 Use `download 2,3` for two files. A space changes the meaning. `download 2 3` saves result 2 to a file named `3`.
 
@@ -79,14 +81,14 @@ Ranges skip gaps. If you name a missing ID individually, Hypertella stops before
 
 ### Check a download's status
 
-| Status                | What it means                                                                                                                  |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `queued`              | Waiting for a free slot or another attempt.                                                                                    |
-| `active`              | Trying to get the file from a peer.                                                                                            |
-| `paused`              | Waiting for you to run `resume`.                                                                                               |
-| `verifying`           | Checking the downloaded file.                                                                                                  |
-| `complete`            | The file is ready. Use `info d1` to find it.                                                                                   |
-| `failed`              | Transfers stopped. Check `info d1` for the error and retry with `resume d1`.                                                   |
+| Status | What it means |
+| --- | --- |
+| `queued` | Waiting for a free slot or another attempt. |
+| `active` | Trying to get the file from a peer. |
+| `paused` | Waiting for you to run `resume`. |
+| `verifying` | Checking the downloaded file. |
+| `complete` | The file is ready. Use `info d1` to find it. |
+| `failed` | Transfers stopped. Check `info d1` for the error and retry with `resume d1`. |
 | `verification_failed` | The file didn't match the expected checksum. Resuming discards that copy and starts over. |
 
 To find both kinds of failure, use `downloads failed,verification_failed`.
@@ -95,17 +97,15 @@ To find both kinds of failure, use `downloads failed,verification_failed`.
 
 Check the list with `downloads` or `queries` first. A status after `clear` applies to downloads. Include `searches` to close searches by status.
 
-| Command                 | Effect                                                                                                               |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `clear searches failed` | Close failed searches. Search filters also include `active` and `complete`.                                          |
-| `clear searches all`    | Close every search, just like `clear`.                                                                               |
-| `clear downloads all`   | Cancel all downloads and clear the list. **Deletes every incomplete file in the list.** Finished files stay on disk. |
+| Command | Effect |
+| --- | --- |
+| `clear searches failed` | Close failed searches. Search filters also include `active` and `complete`. |
+| `clear searches all` | Close every search, just like `clear`. |
+| `clear downloads all` | Cancel all downloads and clear the list. **Deletes every incomplete file in the list.** Finished files stay on disk. |
 
-## Status panel
+## Watch downloads
 
-Keep Hypertella running. In a second terminal, use the same folder and config file to run `hypertella status`. The panel updates every second. Widen the terminal to see file sizes and estimated time remaining.
-
-Use **↑** and **↓** or **k** and **j** to scroll, **Page Up** and **Page Down** to move a page, and **Home** and **End** to jump to either end. Press **q** to close just the panel.
+Keep Hypertella running. In a second terminal, use the same folder and config file to run `hypertella status`. The monitor checks once a second and prints the list when it changes. Each row shows the download ID, status, completed and total bytes, and filename. Type `q` and press **Enter** to close the monitor. Redirecting input or output prints a single snapshot.
 
 For a log in the main window, type `monitor downloads`. Use `monitor on` for all activity and `monitor off` to stop logging.
 
@@ -113,48 +113,58 @@ For a log in the main window, type `monitor downloads`. Use `monitor on` for all
 
 Put files you want to share in the downloads folder shown at startup. Move files out to stop sharing them. The first scan runs in the background. `status` shows its progress and `shares` lists files as they become available. Use `rescan` to start a new scan when one is not already running. Quitting keeps the completed file hashes for next time.
 
-A search can match names and paths inside a shared ZIP. The entire archive is available for download.
+Searches match an archive’s own path or SHA-256. Files inside an archive are excluded from the index.
 
 ## Connect to peers
 
-HyperDHT discovers ultrapeers automatically. Leaves connect to ultrapeers and can browse or download directly from any source. Two leaves cannot open a search session with each other. Run `status` for your public key and `peers` for connected public keys. The direction column shows which side initiated each connection. Short IDs such as `p1` last for one session.
+HyperDHT discovers ultrapeers automatically. Leaves connect to ultrapeers and can browse or download directly from any source. Two leaves cannot open a search session with each other. Public keys have 64 hexadecimal digits. Run `status` for your public key and `peers` for connected public keys. The direction column shows which side initiated each connection. Short IDs such as `p1` last for one session.
 
-| Command         | Effect                                               |
-| --------------- | ---------------------------------------------------- |
-| `connect <key>` | Remember and dial a 64-digit hexadecimal public key. |
-| `browse p1`     | Request the peer’s shared files over HTTP.           |
-| `block <key>`   | Drop that key’s connections and reject future ones.  |
-| `blocked`       | Show blocked keys.                                   |
-| `unblock <key>` | Permit that key again.                               |
-| `save`          | Save settings, keys, shares and jobs.                |
-| `quit`          | Save and close the client.                           |
+| Command | Effect |
+| --- | --- |
+| `connect <key>` | Remember a public key and dial when a slot is free. |
+| `browse p1` | List up to 1,000 shares directly from that peer. |
+| `block <key>` | Drop that key’s connections and reject future ones. |
+| `blocked` | Show blocked keys. |
+| `unblock <key>` | Permit that key again. |
+| `save` | Save the profile and download queue. |
+| `quit` | Save and close the client. |
+
+The prompt’s `status` shows the percentage of routing bits in use and counts of sent, filtered, dropped and duplicate queries. High occupancy means the filter may pass more unrelated traffic. A routing update can take about a second per link to propagate.
 
 ## Configuration
 
-Edit `config` in `hypertella.json` while stopped. Leave `state` alone and keep it private. The identity seed determines your key. Use a different config and data directory for each instance.
+Edit `config` in `hypertella.json` while stopped. Leave `state` alone and keep it private. The identity seed determines your key. Use a different config and data directory for each instance. For example, start two clients with `hypertella --config alice/hypertella.json` and `hypertella --config bob/hypertella.json`.
 
-| Setting                    | Default and meaning                                                                        |
-| -------------------------- | ------------------------------------------------------------------------------------------ |
-| `dataDir`                  | The config directory. Relative folder settings resolve here.                               |
-| `downloadsDir`             | `downloads`, the shared folder and default destination.                                    |
-| `incompleteDownloadsDir`   | `incomplete`, outside the shared folder.                                                   |
-| `downloadQueueSize`        | 6 concurrent transfers.                                                                    |
-| `downloadMaxActivePerHost` | 2 per source public key.                                                                   |
-| `verifyDownloads`          | Check SHA-1 when supplied. Enabled by default.                                             |
-| `mode`                     | `auto` starts as a leaf and becomes an ultrapeer if discovery finds none and there are no pending outbound connections. Use `leaf` to stay a leaf or `ultra` to route searches. |
-| `maxUltrapeerConnections`  | 3 for a leaf, 40 for an ultrapeer. |
-| `maxLeafConnections`       | 100 leaf slots on an ultrapeer. |
-| `rescanSharesSec`          | 30 seconds between automatic scans. |
-| `downloadRetryLimit`       | 10 attempts without progress per source. |
-| `downloadRetryBackoffSec`  | 60 seconds before retrying a source. |
-| `downloadIdleTimeoutMs`    | 60,000 milliseconds of inactivity. |
-| `connectTimeoutMs`         | 20,000 milliseconds for a connection. |
-| `maxConnections`           | 140 search peers in total across both roles.                                                                           |
-| `bootstrap`                | Optional array of HyperDHT bootstrap addresses in host:port form. Omit for the public DHT. |
+| Setting | Default and meaning |
+| --- | --- |
+| `dataDir` | The config directory. Relative folder settings resolve here. |
+| `downloadsDir` | `downloads`, the shared folder and default destination. |
+| `incompleteDownloadsDir` | `incomplete`, outside the shared folder. |
+| `downloadQueueSize` | 6 concurrent transfers. |
+| `downloadMaxActivePerHost` | 2 per source public key. |
+| `verifyDownloads` | Verify the complete SHA-256, including any resumed prefix. Enabled by default. |
+| `mode` | `auto` selects the role. Use `leaf` or `ultra` to keep a fixed role. |
+| `blockedKeys` | Public keys to reject. Empty by default. |
+| `monitorIgnoreEvents` | Event names to hide from the monitor, such as `QUERY_RECEIVED`. Scan errors are always shown. Empty by default. |
+| `maxUltrapeerConnections` | 3 for a leaf, 40 for an ultrapeer. |
+| `maxLeafConnections` | 100 leaf slots on an ultrapeer. |
+| `rescanSharesSec` | 30 seconds between automatic scans. |
+| `downloadRetryLimit` | 10 attempts without progress per source. |
+| `downloadRetryBackoffSec` | 60 seconds before retrying a source. |
+| `downloadIdleTimeoutMs` | 60,000 milliseconds of inactivity. |
+| `connectTimeoutMs` | 20,000 milliseconds for a connection. |
+| `maxConnections` | 140 search peers in total across both roles. |
+| `bootstrap` | Optional array of HyperDHT bootstrap addresses in host:port form. Omit for the public DHT. |
+
+### Automatic role selection
+
+In `auto` mode the client starts as a leaf. After a successful discovery it can become an ultrapeer if it finds no peers or if the available ultrapeers stay full. Promotion requires **more than 2 GiB of available RAM**. If the reading is low or unavailable, the client stays a leaf and tries again later. A drop in available memory alone does not demote an existing ultrapeer.
+
+Use `leaf` on a device that should never route other clients’ searches. Use `ultra` to provide routing even when the memory check would prevent automatic promotion.
 
 ## Scripted usage
 
-In a terminal, use one `--exec` per command. This example waits for connections, starts a search, waits for replies and prints the results.
+In a terminal, use one `--exec` per command. This example allows five seconds for discovery and five seconds for replies.
 
 ```sh
 hypertella run \
@@ -165,4 +175,4 @@ hypertella run \
   --exec 'quit'
 ```
 
-Increase the waits if connections or results take longer. `sleep` accepts fractions of a second. Commands run in order, even after an error. End with `quit` if you want Hypertella to close.
+Increase the delays on a slow network. `sleep` accepts fractions of a second. Commands run in order, even after an error. End with `quit` if you want Hypertella to close.

@@ -1,4 +1,4 @@
-//! HyperDHT listener. Search and HTTP each get their own encrypted stream.
+//! HyperDHT listener. Search and transfers each get their own encrypted stream.
 //! A swarm's one-connection-per-key policy would reject concurrent GETs.
 use anyhow::{Context, Result, ensure};
 use libudx::UdxRuntime;
@@ -69,6 +69,12 @@ impl Transport {
         self.identity.public_key
     }
     pub async fn discover(&self, ultra: bool) -> Result<Vec<Key>> {
+        self.refresh(ultra, true).await
+    }
+    pub async fn retire(&self) {
+        let _ = self.dht.unannounce(topic(), &self.identity).await;
+    }
+    pub async fn refresh(&self, ultra: bool, lookup: bool) -> Result<Vec<Key>> {
         self.dht.bootstrapped().await?;
         self.dht
             .announce(hash(&self.key()), &self.identity, &[])
@@ -77,6 +83,9 @@ impl Transport {
             self.dht
                 .announce(topic(), &self.identity, &self.dht.current_relay_addresses())
                 .await?;
+        }
+        if !lookup {
+            return Ok(vec![]);
         }
         Ok(self
             .dht

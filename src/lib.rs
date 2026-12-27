@@ -1,10 +1,25 @@
+#![doc = include_str!("../LIBRARY.md")]
+
 pub mod catalog;
+mod client;
 pub mod config;
 pub mod downloads;
-pub mod http;
+mod events;
+mod memory;
 pub mod node;
+mod overlay;
+pub mod policy;
 pub mod qrp;
 pub mod routing;
 mod session;
+pub mod transfer;
 pub mod transport;
 pub mod wire;
+
+pub use anyhow::Result;
+pub use client::{Client, PeerInfo, Request, SearchInfo, Status};
+pub use config::{Config, Mode, Profile};
+pub use downloads::{Hit, Job};
+pub use events::Event;
+pub use transport::Key;
+pub use wire::Offer;

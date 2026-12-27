@@ -1,7 +1,7 @@
 use crate::{
     catalog::{checked_file, digest},
     config::{Profile, key, read_json, save_json},
-    http,
+    transfer,
     transport::Transport,
     wire::Offer,
 };
@@ -24,8 +24,6 @@ pub struct Hit {
     pub query_hops: u8,
     pub query_id_hex: String,
     pub result_no: u64,
-    #[serde(default)]
-    pub urns: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,15 +47,15 @@ pub const STATES: &[&str] = &[
     "verification_failed",
     "paused",
 ];
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: String,
     pub status: String,
     pub file_name: String,
-    pub file_size: u32,
-    pub sha1_urn: Option<String>,
-    pub urns: Vec<String>,
+    pub file_size: u64,
+    #[serde(with = "crate::config::hash_hex")]
+    pub sha256: crate::wire::Hash,
     pub dest_path: PathBuf,
     pub incomplete_path: PathBuf,
     pub bytes_completed: u64,
@@ -95,7 +93,7 @@ impl Store {
                 key(&source.hit.public_key)?;
                 ensure!(
                     source.hit.offer.file_size == j.file_size
-                        && j.sha1_urn == source.hit.offer.sha1_urn,
+                        && j.sha256 == source.hit.offer.sha256,
                     "source mismatch"
                 );
             }
@@ -160,9 +158,11 @@ impl Job {
         self.updated_at = now();
     }
     fn add(&mut self, h: Hit) {
-        if self.sources.iter().any(|s| {
-            s.hit.public_key == h.public_key && s.hit.offer.file_index == h.offer.file_index
-        }) {
+        if self
+            .sources
+            .iter()
+            .any(|s| s.hit.public_key == h.public_key)
+        {
             return;
         }
         self.sources.push(Source {
@@ -187,10 +187,7 @@ impl Job {
     }
     fn finish(&mut self) -> Result<()> {
         let mut src = checked_file(&self.incomplete_path, false)?;
-        ensure!(
-            src.metadata()?.len() == u64::from(self.file_size),
-            "wrong final size"
-        );
+        ensure!(src.metadata()?.len() == self.file_size, "wrong final size");
         if self.incomplete_path != self.dest_path {
             let parent = self.dest_path.parent().context("missing directory")?;
             fs::create_dir_all(parent)?;
@@ -258,12 +255,7 @@ impl Queue {
         );
         if dest.is_none()
             && let Some(j) = self.store.jobs.iter_mut().find(|j| {
-                j.status != "complete"
-                    && j.file_size == f.file_size
-                    && (j.sha1_urn.is_some() && j.sha1_urn == f.sha1_urn
-                        || j.sources
-                            .iter()
-                            .any(|s| s.hit.public_key == hit.public_key && s.hit.offer == *f))
+                j.status != "complete" && j.file_size == f.file_size && j.sha256 == f.sha256
             })
         {
             j.add(hit);
@@ -305,18 +297,17 @@ impl Queue {
             !taken(&path)
                 && path != p.file
                 && path != self.path
-                && path != p.data.join("share-index.json"),
+                && path != p.data.join(crate::config::INDEX_FILE)
+                && path != p.data.join("share-index.json")
+                && path != p.data.join("hypertella-downloads.json"),
             "destination in use"
         );
         let (partial, bytes) = if path.symlink_metadata().is_ok() {
             let len = checked_file(&path, false)?.metadata()?.len();
-            ensure!(
-                len < u64::from(f.file_size),
-                "existing file is not a partial"
-            );
+            ensure!(len < f.file_size, "existing file is not a partial");
             (path.clone(), len)
         } else {
-            let tmp = p.partial.join(format!("{id}-{name}.part"));
+            let tmp = p.partial.join(format!("sha256-{id}-{name}.part"));
             ensure!(!taken(&tmp), "partial already in use");
             File::create_new(&tmp)?;
             (tmp, 0)
@@ -326,8 +317,7 @@ impl Queue {
             status: "queued".into(),
             file_name: f.file_name.clone(),
             file_size: f.file_size,
-            sha1_urn: f.sha1_urn.clone(),
-            urns: hit.urns.clone(),
+            sha256: f.sha256,
             dest_path: path,
             incomplete_path: partial,
             bytes_completed: bytes,
@@ -408,7 +398,7 @@ impl Queue {
         }
         self.save()
     }
-    pub async fn tick(&mut self, p: &Profile, net: &Transport) -> Result<Vec<String>> {
+    pub async fn tick(&mut self, p: &Profile, net: &Transport) -> Result<Vec<crate::Event>> {
         let cfg = p.cfg();
         let mut dirty = false;
         let mut changes = vec![];
@@ -426,8 +416,9 @@ impl Queue {
                 *running
                     .entry(j.sources[run.source].hit.public_key.clone())
                     .or_default() += 1;
-                if size == u64::from(j.file_size) && j.status == "active" {
+                if size == j.file_size && j.status == "active" {
                     j.status("verifying");
+                    changes.push(crate::Event::download(j));
                     dirty = true;
                 }
                 continue;
@@ -443,7 +434,7 @@ impl Queue {
                 }
                 Ok(false) => {
                     j.status("verification_failed");
-                    j.error = Some("SHA-1 mismatch".into());
+                    j.error = Some("SHA-256 mismatch".into());
                 }
                 Err(err) => {
                     j.error = Some(err.to_string());
@@ -458,12 +449,7 @@ impl Queue {
                     j.status("queued")
                 }
             }
-            changes.push(format!(
-                "{} {} {}",
-                j.id,
-                j.status,
-                j.error.as_deref().unwrap_or("")
-            ));
+            changes.push(crate::Event::download(j));
             dirty = true;
         }
         for j in &mut self.store.jobs {
@@ -481,7 +467,7 @@ impl Queue {
                 j.status("failed");
                 j.error.get_or_insert("no available sources".into());
                 dirty = true;
-                changes.push(format!("{} failed", j.id));
+                changes.push(crate::Event::download(j));
                 continue;
             }
             let Some((i, s)) = j
@@ -514,14 +500,12 @@ impl Queue {
                     File::create_new(&path)?;
                 }
                 let file = checked_file(&path, true)?;
-                http::download(&net, &cfg, peer, &offer, file).await?;
-                if cfg.verify_downloads
-                    && let Some(expected) = offer.sha1_urn
-                {
+                transfer::download(&net, &cfg, peer, &offer, file).await?;
+                if cfg.verify_downloads {
                     let hash =
                         tokio::task::spawn_blocking(move || digest(checked_file(&path, false)?))
                             .await??;
-                    return Ok(hash == expected);
+                    return Ok(hash == offer.sha256);
                 }
                 Ok(true)
             });
@@ -533,7 +517,7 @@ impl Queue {
                     task,
                 },
             );
-            changes.push(format!("{} active", j.id));
+            changes.push(crate::Event::download(j));
             dirty = true;
         }
         if dirty {

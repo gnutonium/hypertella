@@ -84,12 +84,15 @@ pub struct State {
     pub seed: String,
     #[serde(default)]
     pub peers: Vec<String>,
+    #[serde(default)]
+    pub recent: Vec<String>,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             seed: hex::encode(rand::random::<Key>()),
             peers: vec![],
+            recent: vec![],
         }
     }
 }
@@ -101,12 +104,25 @@ pub struct Document {
     pub state: State,
 }
 
+pub const QUEUE_FILE: &str = "hypertella-downloads-sha256.json";
+pub const INDEX_FILE: &str = "share-index-sha256.json";
 pub struct Profile {
     pub file: PathBuf,
     pub doc: Document,
     pub data: PathBuf,
     pub shared: PathBuf,
     pub partial: PathBuf,
+}
+// Keep private JSON compact even with pretty printing. Binary frames use
+// the fixed-width bytes directly.
+pub(crate) mod hash_hex {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(hash: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(hash))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<[u8; 32], D::Error> {
+        super::key(&String::deserialize(de)?).map_err(D::Error::custom)
+    }
 }
 pub fn key(s: &str) -> Result<Key> {
     let mut bytes = [0; 32];
@@ -126,6 +142,13 @@ pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 impl Profile {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::open(path, None)
+    }
+    /// Apply and persist settings while preserving the existing identity and peer cache.
+    pub fn configure(path: &Path, config: Config) -> Result<Self> {
+        Self::open(path, Some(config))
+    }
+    fn open(path: &Path, config: Option<Config>) -> Result<Self> {
         let file = std::path::absolute(path)?;
         ensure!(
             !file
@@ -138,9 +161,18 @@ impl Profile {
         } else {
             Document::default()
         };
+        if let Some(config) = config {
+            doc.config = config;
+        }
         key(&doc.state.seed)?;
         let c = &mut doc.config;
-        for s in c.blocked_keys.iter_mut().chain(&mut doc.state.peers) {
+        doc.state.recent.truncate(32);
+        for s in c
+            .blocked_keys
+            .iter_mut()
+            .chain(&mut doc.state.peers)
+            .chain(&mut doc.state.recent)
+        {
             *s = hex::encode(key(s)?);
         }
         for limit in [
@@ -203,7 +235,7 @@ impl Profile {
         &self.doc.config
     }
     pub fn jobs(&self) -> PathBuf {
-        self.data.join("hypertella-downloads.json")
+        self.data.join(QUEUE_FILE)
     }
 }
 #[cfg(test)]

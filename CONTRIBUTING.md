@@ -6,21 +6,51 @@ Use stable Rust with Cargo, rustfmt and Clippy. Run these commands from the chec
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo test --locked --no-default-features --test headless
 cargo build --release --locked
 ```
 
 On systems with Bash, `bash scripts/verify-steps.sh` runs the checks and a CLI smoke test. The [build workflow](.github/workflows/build.yml) runs on Windows, Linux and macOS for x86-64 and ARM64. Each job runs tests, checks the release executable’s version and prepares a standalone executable on Windows and Linux or a tar.gz archive with the command guide and license on macOS. The final job collects all six downloads and a verified `SHA256SUMS` file in the `hypertella-release` artifact.
 
-To install locally with Cargo, run `cargo install --locked --path .`. The release executable is `target/release/hypertella` or `target\release\hypertella.exe` on Windows.
+To install locally with Cargo, run `cargo install --locked --path .`. After a local release build, the executable is `target/release/hypertella` or `target\release\hypertella.exe` on Windows.
 
 The integration tests start a private HyperDHT on loopback UDP, create temporary profiles, and exchange real messages. They need local sockets. Run `cargo test --locked --test network -- --nocapture` to see which peers handle a search. For manual testing, use separate profiles and share only disposable files.
+
+## Library and CLI
+
+The default `cli` feature builds the interactive client, startup scripts and plain text monitor. Use `cargo build --release --locked --no-default-features --lib` for the [headless Rust library](LIBRARY.md). Run `cargo test --locked --no-default-features` to exercise the library independently. The [headless integration tests](tests/headless.rs) cover both polling on a regular thread and async control of two live clients.
+
+## Offline search model
+
+Run the model with a leaf count and the number of searches per scenario. The minimum is 1,000 leaves.
+
+```sh
+cargo run --locked --release --example simulate -- 1000000 1000
+```
+
+The [simulator](examples/simulate.rs) uses a fixed seed, up to three parents per leaf, up to 99 leaves per ultrapeer and up to 40 mesh neighbors. It shares [round budgets and fanout](src/policy.rs) with the client and checks the transmission bound in every round. It runs separately from the client.
+
+Each copy represents one matching leaf. False positives and delivery loss are synthetic probabilities. A saturated filter passes every query. The simulation counts QUERY transmissions, duplicate deliveries, distinct matching leaves and visits to the busiest ultrapeer. It assumes all results return before the next round. It does not model transport overhead, real filenames, DHT load, CPU, queueing, timeouts or evolving membership.
+
+With seed 42, a million leaves and 1,000 trials per scenario on Linux x64, the simulator produced these results. Success means at least one matching source. The first three scenarios assume 1% false positives and zero delivery loss.
+
+| Copies | Successful searches | Mean QUERY frames | Peak QUERY frames |
+| ---: | ---: | ---: | ---: |
+| 100,000 | 100% | 17.3 | 80 |
+| 1,000 | 100% | 105.2 | 214 |
+| 1 | 4.7% | 53.4 | 78 |
+| 1,000 with saturated filters and 10% loss | 15.7% | 291.3 | 336 |
+| 0 with saturated filters and zero loss | 0% | 336.0 | 336 |
+
+The [router tests](src/routing.rs) also check the 336-frame limit with a tree in which every filter passes and no paths overlap.
 
 ## Reading order
 
 - [main.rs](src/main.rs), [commands.rs](src/commands.rs) and [terminal.rs](src/terminal.rs) handle startup, scripting, the prompt and status panel.
-- [node.rs](src/node.rs) owns connections, discovery and scheduling. [transport.rs](src/transport.rs) handles HyperDHT and [session.rs](src/session.rs) separates HTTP and search traffic.
+- [client.rs](src/client.rs) owns the worker and the public request API. [events.rs](src/events.rs) defines notifications for the CLI and embedded applications.
+- [node.rs](src/node.rs) owns connections, discovery and scheduling. [overlay.rs](src/overlay.rs) handles role policy. [transport.rs](src/transport.rs) handles HyperDHT and [session.rs](src/session.rs) separates direct transfers from search traffic.
 - [wire.rs](src/wire.rs), [qrp.rs](src/qrp.rs) and [routing.rs](src/routing.rs) implement the [protocol](DEVELOPER.md).
-- [catalog.rs](src/catalog.rs), [http.rs](src/http.rs) and [downloads.rs](src/downloads.rs) cover sharing, transfers and queue persistence.
+- [catalog.rs](src/catalog.rs), [transfer.rs](src/transfer.rs) and [downloads.rs](src/downloads.rs) cover sharing, transfers and queue persistence.
 - [config.rs](src/config.rs) manages profiles and atomic JSON writes.
 
 Keep the lockfile in sync with Cargo.toml. Include tests with protocol changes and document any wire changes. Never include a live seed, download store, or share index in a patch.
