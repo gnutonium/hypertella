@@ -12,7 +12,8 @@ use std::{
     fs::{self, File},
     io::{Read, Seek},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    sync::Arc,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 // Compare open file identities and reject hard links on each supported OS.
@@ -57,7 +58,10 @@ pub fn checked_file(path: &Path, append: bool) -> Result<File> {
     );
     Ok(f)
 }
-pub fn digest(mut f: File) -> Result<String> {
+pub fn digest(f: File) -> Result<String> {
+    hash_file(f, |_| Ok(()))
+}
+fn hash_file(mut f: File, mut update: impl FnMut(usize) -> Result<()>) -> Result<String> {
     let mut hash = Sha1::new();
     let mut buf = [0u8; 65536];
     f.rewind()?;
@@ -66,6 +70,7 @@ pub fn digest(mut f: File) -> Result<String> {
         if n == 0 {
             break;
         }
+        update(n)?;
         hash.update(&buf[..n]);
     }
     Ok(format!(
@@ -149,23 +154,106 @@ impl Share {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Catalog {
-    pub files: Vec<Share>,
+    pub files: Vec<Arc<Share>>,
     pub table: Table,
     pub root: PathBuf,
 }
+// Dropping the progress receiver cancels disk I/O, including an in-flight
+// hash. Aborting a Tokio blocking task alone would leave it running on quit.
+pub(crate) struct Scan {
+    pub task: tokio::task::JoinHandle<Result<Catalog>>,
+    progress: tokio::sync::watch::Receiver<String>,
+    previews: tokio::sync::watch::Receiver<Option<Arc<Catalog>>>,
+}
+impl Scan {
+    pub fn start(root: PathBuf, index: PathBuf, initial: bool) -> Self {
+        let (tx, progress) = tokio::sync::watch::channel("Counting files".to_owned());
+        let (snapshots, previews) = tokio::sync::watch::channel(None);
+        let task = tokio::task::spawn_blocking(move || {
+            let mut last = Instant::now();
+            let mut published = 0;
+            Catalog::build(root, index, |done, total, bytes, catalog| {
+                if tx.is_closed() {
+                    return false;
+                }
+                if last.elapsed() >= Duration::from_secs(1) {
+                    last = Instant::now();
+                    let msg = match total {
+                        None => format!("Counting files  {done} found"),
+                        Some(total) => format!(
+                            "Indexing  {done}/{total} files checked  {} MiB hashed",
+                            bytes / (1 << 20)
+                        ),
+                    };
+                    tx.send_replace(msg);
+                    // Publish verified files during startup. Subsequent rescans
+                    // keep the previous catalog available until the swap.
+                    if initial && catalog.files.len() != published {
+                        published = catalog.files.len();
+                        snapshots.send_replace(Some(Arc::new(catalog.clone())));
+                    }
+                }
+                true
+            })
+        });
+        Self {
+            task,
+            progress,
+            previews,
+        }
+    }
+    pub fn progress(&self) -> String {
+        self.progress.borrow().clone()
+    }
+    pub async fn cancel(self) {
+        drop(self.progress);
+        // Finish the atomic checkpoint before another run can use the profile.
+        let _ = self.task.await;
+    }
+    pub fn preview(&mut self) -> Option<Arc<Catalog>> {
+        if self.previews.has_changed().unwrap_or(false) {
+            self.previews.borrow_and_update().clone()
+        } else {
+            None
+        }
+    }
+}
+
 impl Catalog {
     pub fn scan(root: PathBuf, index: PathBuf) -> Result<Self> {
+        Self::build(root, index, |_, _, _, _| true)
+    }
+    fn build(
+        root: PathBuf,
+        index: PathBuf,
+        mut update: impl FnMut(usize, Option<usize>, u64, &Self) -> bool,
+    ) -> Result<Self> {
+        let mut catalog = Self {
+            root,
+            ..Self::default()
+        };
+        ensure!(
+            catalog.root.canonicalize()? == catalog.root,
+            "shared directory changed"
+        );
         let old: Index = read_json(&index).unwrap_or_default();
         let cached: HashMap<_, _> = old.files.iter().map(|e| (&e.rel, e)).collect();
         let mut paths = vec![];
-        let mut dirs = vec![root.clone()];
+        let mut dirs = vec![catalog.root.clone()];
         while let Some(dir) = dirs.pop() {
-            if dir.canonicalize()? != dir {
+            ensure!(update(paths.len(), None, 0, &catalog), "scan cancelled");
+            if dir != catalog.root && dir.canonicalize().as_ref().ok() != Some(&dir) {
                 continue;
             }
-            for file in fs::read_dir(dir)?.flatten() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(_) if dir != catalog.root => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for file in entries.flatten() {
+                ensure!(update(paths.len(), None, 0, &catalog), "scan cancelled");
                 let Ok(kind) = file.file_type() else { continue };
                 if kind.is_dir() {
                     dirs.push(file.path())
@@ -175,11 +263,14 @@ impl Catalog {
             }
         }
         paths.sort();
-        let mut catalog = Self {
-            root,
-            ..Self::default()
-        };
-        for path in paths {
+        let total = Some(paths.len());
+        let mut bytes = 0u64;
+        let mut cancelled = false;
+        for (done, path) in paths.into_iter().enumerate() {
+            if !update(done, total, bytes, &catalog) {
+                cancelled = true;
+                break;
+            }
             let rel = path.strip_prefix(&catalog.root)?.to_owned();
             let Some(file_name) = path.file_name().and_then(|v| v.to_str()) else {
                 continue;
@@ -202,9 +293,20 @@ impl Catalog {
                     && crate::wire::sha1_urn(&e.sha1_urn).as_ref() == Some(&e.sha1_urn)
             }) {
                 Some(e) => e.sha1_urn.clone(),
-                None => match digest(f.try_clone()?) {
-                    Ok(s) => s,
-                    Err(_) => continue,
+                None => match hash_file(f.try_clone()?, |n| {
+                    bytes += n as u64;
+                    cancelled = !update(done, total, bytes, &catalog);
+                    ensure!(!cancelled, "scan cancelled");
+                    Ok(())
+                }) {
+                    Ok(s)
+                        if timestamp(&f).ok() == Some(mtime_ns)
+                            && f.metadata()?.len() == u64::from(size) =>
+                    {
+                        s
+                    }
+                    _ if cancelled => break,
+                    _ => continue,
                 },
             };
             let mut names = vec![Name::new(&rel.to_string_lossy())];
@@ -229,7 +331,7 @@ impl Catalog {
                 file_name: file_name.into(),
                 sha1_urn: Some(sha1_urn.clone()),
             };
-            catalog.files.push(Share {
+            catalog.files.push(Arc::new(Share {
                 offer,
                 entry: Entry {
                     rel,
@@ -238,12 +340,20 @@ impl Catalog {
                     sha1_urn,
                 },
                 names,
-            });
+            }));
         }
-        let next = Index {
+        let mut next = Index {
             version: 1,
             files: catalog.files.iter().map(|s| s.entry.clone()).collect(),
         };
+        if cancelled {
+            // Retain cached hashes for the unvisited part of the sorted tree.
+            let Some(last) = next.files.last() else {
+                return Ok(catalog);
+            };
+            let tail = old.files.partition_point(|e| e.rel <= last.rel);
+            next.files.extend_from_slice(&old.files[tail..]);
+        }
         if old.version != 1 || old.files != next.files {
             save_json(&index, &next)?
         }
@@ -255,6 +365,32 @@ impl Catalog {
 mod tests {
     use super::*;
     use std::io::Write;
+    #[test]
+    fn interruption_preserves_completed_hashes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("shared");
+        fs::create_dir(&root).unwrap();
+        let index = dir.path().join("index.json");
+        fs::write(root.join("c"), b"previously cached").unwrap();
+        Catalog::scan(root.clone(), index.clone()).unwrap();
+        fs::write(root.join("a"), b"first").unwrap();
+        fs::write(root.join("b"), vec![1u8; 200_000]).unwrap();
+        let partial =
+            Catalog::build(root.clone(), index.clone(), |_, _, bytes, _| bytes <= 5).unwrap();
+        assert_eq!(partial.files.len(), 1);
+        let checkpoint: Index = read_json(&index).unwrap();
+        assert_eq!(checkpoint.files.len(), 2);
+        assert_eq!(checkpoint.files[0].rel, Path::new("a"));
+        assert_eq!(checkpoint.files[1].rel, Path::new("c"));
+        let mut read = 0;
+        let full = Catalog::build(root, index, |_, _, bytes, _| {
+            read = bytes;
+            true
+        })
+        .unwrap();
+        assert_eq!(read, 200_000);
+        assert_eq!(full.files.len(), 3);
+    }
     #[test]
     fn archive_terms_hash_cache_and_changed_files() {
         let dir = tempfile::tempdir().unwrap();

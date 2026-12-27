@@ -166,6 +166,9 @@ impl Shell {
                     n.router.catalog.files.len(),
                     n.queue.store.jobs.len()
                 );
+                if let Some(progress) = n.scan_progress() {
+                    println!("{progress}")
+                }
             }
             "peers" => {
                 for p in n.router.peers.values() {
@@ -187,6 +190,9 @@ impl Shell {
                 }
             }
             "shares" => {
+                if let Some(progress) = n.scan_progress() {
+                    println!("{progress} • showing indexed files")
+                }
                 for s in &n.router.catalog.files {
                     println!(
                         "{}  {} bytes  {}",
@@ -195,8 +201,8 @@ impl Shell {
                 }
             }
             "rescan" => {
-                n.rescan().await?;
-                println!("{} shared files", n.router.catalog.files.len())
+                n.request_scan();
+                println!("Scanning in the background. Use status to check progress.")
             }
             "save" => {
                 n.profile.save()?;

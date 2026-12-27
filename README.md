@@ -41,7 +41,7 @@ The client keeps its profile in the current directory by default. Use `--config`
 
 **Everything in the downloads folder is shared, including completed downloads.** Open `hypertella.json` to change `config.downloadsDir` before connecting. Keep this file private. Its seed controls your identity.
 
-Put a file in `downloads/`, then run the same command without `init`. Type `shares` to check the list. Use `rescan` after adding or removing files, or wait for the next scan.
+Put a file in `downloads/`, then run the same command without `init`. You can search while the folder is indexed. Type `status` to see progress or `shares` to list indexed files. Use `rescan` after adding or removing files, or wait for the next scan.
 
 ## Find a file
 

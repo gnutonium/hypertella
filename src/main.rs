@@ -104,11 +104,16 @@ async fn run(n: &mut Node, mut scripts: VecDeque<String>) -> Result<()> {
     loop {
         timer.tick().await;
         for msg in n.tick().await? {
-            if shell.show(n, &msg) {
+            if msg.starts_with("SCAN_ERROR ") || shell.show(n, &msg) {
                 prompt.message(&msg)?
             }
         }
         if Instant::now() < wake {
+            continue;
+        }
+        // A scripted listing expects a complete snapshot. Interactive
+        // commands stay available throughout the scan.
+        if scripts.front().is_some_and(|s| s.trim() == "shares") && n.scan_progress().is_some() {
             continue;
         }
         let line = if let Some(s) = scripts.pop_front() {

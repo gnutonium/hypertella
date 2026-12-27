@@ -82,16 +82,24 @@ pub struct Prompt {
     history: Vec<String>,
     offset: usize,
     raw: Option<Raw>,
+    progress: Option<String>,
 }
 impl Prompt {
     fn draw(&self) -> Result<()> {
         let cols = terminal::size()?.0.saturating_sub(6) as usize;
+        let progress = self
+            .progress
+            .as_deref()
+            .filter(|s| s.len() + self.line.len() + 4 < cols);
         let start = self.line.chars().count().saturating_sub(cols);
         execute!(
             io::stdout(),
             cursor::MoveToColumn(0),
             Clear(ClearType::CurrentLine)
         )?;
+        if let Some(progress) = progress {
+            print!("[{progress}] ")
+        }
         print!("hy> {}", self.line.chars().skip(start).collect::<String>());
         io::stdout().flush()?;
         Ok(())
@@ -111,8 +119,12 @@ impl Prompt {
         Ok(())
     }
     pub fn poll(&mut self, n: &Node) -> Result<Option<String>> {
-        if self.raw.is_none() {
-            self.raw = Some(Raw::start(false)?);
+        let progress = n.scan_progress();
+        if self.raw.is_none() || self.progress != progress {
+            self.progress = progress;
+            if self.raw.is_none() {
+                self.raw = Some(Raw::start(false)?)
+            }
             self.draw()?
         }
         while event::poll(Duration::ZERO)? {

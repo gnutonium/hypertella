@@ -111,7 +111,7 @@ For a log in the main window, type `monitor downloads`. Use `monitor on` for all
 
 ## Share files
 
-Put files you want to share in the downloads folder shown at startup. Move files out to stop sharing them. Run `rescan` to pick up changes immediately and `shares` to review the list.
+Put files you want to share in the downloads folder shown at startup. Move files out to stop sharing them. The first scan runs in the background. `status` shows its progress and `shares` lists files as they become available. Use `rescan` to start a new scan when one is not already running. Quitting keeps the completed file hashes for next time.
 
 A search can match names and paths inside a shared ZIP. The entire archive is available for download.
 

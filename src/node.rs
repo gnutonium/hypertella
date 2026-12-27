@@ -1,5 +1,5 @@
 use crate::{
-    catalog::Catalog,
+    catalog::{Catalog, Scan},
     config::{Mode, Profile, key},
     downloads::Queue,
     http,
@@ -36,17 +36,18 @@ pub struct Node {
     events: mpsc::Receiver<(u64, Event)>,
     discovery: Option<JoinHandle<Result<Vec<Key>>>>,
     refresh: Instant,
-    scan: Option<JoinHandle<Result<Catalog>>>,
+    scan: Option<Scan>,
     rescan: Instant,
 }
 impl Node {
     pub async fn start(profile: Profile) -> Result<Self> {
         let cfg = profile.cfg();
         let queue = Queue::open(profile.jobs())?;
-        let catalog = Catalog::scan(
+        let scan = Scan::start(
             profile.shared.clone(),
             profile.data.join("share-index.json"),
-        )?;
+            true,
+        );
         let (net, incoming) = Transport::start(
             key(&profile.doc.state.seed)?,
             cfg.bootstrap.clone(),
@@ -61,7 +62,7 @@ impl Node {
         let router = Router::new(
             net.key(),
             cfg.mode == Mode::Ultra,
-            Arc::new(catalog),
+            Arc::new(Catalog::default()),
             blocked,
         );
         let (tx, events) = mpsc::channel(256);
@@ -77,7 +78,7 @@ impl Node {
             events,
             discovery: None,
             refresh: Instant::now(),
-            scan: None,
+            scan: Some(scan),
             rescan: Instant::now(),
         };
         node.discover();
@@ -286,7 +287,11 @@ impl Node {
         if self.discovery.is_none() && Instant::now() >= self.refresh {
             self.discover()
         }
-        if self.scan.as_ref().is_some_and(|h| h.is_finished()) {
+        if let Some(preview) = self.scan.as_mut().and_then(Scan::preview) {
+            self.router.catalog = preview;
+            self.refresh_tables();
+        }
+        if self.scan.as_ref().is_some_and(|s| s.task.is_finished()) {
             match self.finish_scan().await {
                 Ok(()) => {}
                 Err(e) => messages.push(format!("SCAN_ERROR {e}")),
@@ -295,7 +300,7 @@ impl Node {
         if self.scan.is_none()
             && self.rescan.elapsed() >= Duration::from_secs(self.profile.cfg().rescan_shares_sec)
         {
-            self.begin_scan()
+            self.request_scan()
         }
         self.router.prune();
         for change in self.queue.tick(&self.profile, &self.net).await? {
@@ -303,16 +308,23 @@ impl Node {
         }
         Ok(messages)
     }
-    fn begin_scan(&mut self) {
-        let root = self.profile.shared.clone();
-        let index = self.profile.data.join("share-index.json");
-        self.scan = Some(tokio::task::spawn_blocking(move || {
-            Catalog::scan(root, index)
-        }));
+    pub fn scan_progress(&self) -> Option<String> {
+        self.scan.as_ref().map(Scan::progress)
+    }
+    pub fn request_scan(&mut self) {
+        if self.scan.is_none() {
+            self.scan = Some(Scan::start(
+                self.profile.shared.clone(),
+                self.profile.data.join("share-index.json"),
+                false,
+            ));
+        }
     }
     async fn finish_scan(&mut self) -> Result<()> {
         self.rescan = Instant::now();
-        let catalog = self.scan.take().context("no scan")?.await??;
+        let result = (&mut self.scan.as_mut().context("no scan")?.task).await;
+        self.scan = None;
+        let catalog = result??;
         self.router.catalog = Arc::new(catalog);
         self.refresh_tables();
         Ok(())
@@ -321,7 +333,7 @@ impl Node {
         if self.scan.is_some() {
             self.finish_scan().await?
         }
-        self.begin_scan();
+        self.request_scan();
         self.finish_scan().await
     }
     pub fn connect(&mut self, k: Key) -> Result<()> {
@@ -380,6 +392,9 @@ impl Node {
         }
     }
     pub async fn stop(&mut self) -> Result<()> {
+        if let Some(scan) = self.scan.take() {
+            scan.cancel().await;
+        }
         self.incoming.close();
         self.links.clear();
         if let Some(t) = self.discovery.take() {
