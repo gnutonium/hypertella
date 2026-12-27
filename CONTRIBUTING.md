@@ -9,7 +9,9 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-On systems with Bash, `bash scripts/verify-steps.sh` runs the checks and a CLI smoke test. The [build workflow](.github/workflows/build.yml) runs on Windows, Linux and macOS for x86-64 and ARM64. Each job uploads the executable for its own platform.
+On systems with Bash, `bash scripts/verify-steps.sh` runs the checks and a CLI smoke test. The [build workflow](.github/workflows/build.yml) runs on Windows, Linux and macOS for x86-64 and ARM64. Each job runs tests, checks the release executable’s version and packages it with the command guide and license. The final job collects all six archives and a verified `SHA256SUMS` file in the `hypertella-release` artifact.
+
+To install locally with Cargo, run `cargo install --locked --path .`. The release executable is `target/release/hypertella` or `target\release\hypertella.exe` on Windows.
 
 The integration tests start a private HyperDHT on loopback UDP, create temporary profiles, and exchange real messages. They need local sockets. Run `cargo test --locked --test network -- --nocapture` to see which peers handle a search. For manual testing, use separate profiles and share only disposable files.
 
