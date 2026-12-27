@@ -1,6 +1,6 @@
-.git
-dist
-downloads
-node_modules
-gnutella.json
-share-index.json
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/*.rs
+!hypertella.json.example

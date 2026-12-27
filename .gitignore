@@ -1,13 +1,39 @@
-dist/
-node_modules/
-/downloads/
-/incomplete/
-/shared/
-/gnutella.json
+# Cargo builds and local release artifacts. Cargo.lock is tracked.
+/target/
+/dist/
+/hypertella
+/hypertella.exe
+*.rs.bk
+*.pdb
+
+# --config accepts any JSON filename. Profiles contain private seeds.
+*.json
+*.json.*
+!/hypertella.json.example
+.tmp??????
+downloads/
+incomplete/
+shared/
+*.part
+
+# Local credentials, logs and tooling
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+.aws/
+.codex/
+.agents/
 *.[Ll][Oo][Gg]
 *.[Ll][Oo][Gg].*
-/downloads.json
-/share-index.json
-.codex
-# GTK Gnutella is our compatibility target; keep the reference checkout local.
-gtk-gnutella-REFERENCE-ONLY/
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

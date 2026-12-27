@@ -1,0 +1,264 @@
+use hypertella::transport::Transport;
+use peeroxide_dht::hyperdht::{HyperDhtConfig, spawn};
+use std::time::Duration;
+
+#[tokio::test]
+async fn simultaneous_connections() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let rt = libudx::UdxRuntime::new().unwrap();
+        let mut cfg = HyperDhtConfig::default();
+        cfg.dht.host = "127.0.0.1".into();
+        cfg.dht.firewalled = false;
+        let (_, root, _) = spawn(&rt, cfg).await.unwrap();
+        let nodes = Some(vec![format!(
+            "127.0.0.1:{}",
+            root.local_port().await.unwrap()
+        )]);
+        let (a, mut rx) = Transport::start(rand::random(), nodes.clone(), 32)
+            .await
+            .unwrap();
+        a.discover(true).await.unwrap();
+        let (b, _rx) = Transport::start(rand::random(), nodes, 32).await.unwrap();
+        assert!(b.discover(true).await.unwrap().contains(&a.key()));
+        let mut streams = vec![];
+        for n in 1..=3 {
+            let mut c = b.connect(a.key(), Duration::from_secs(5)).await.unwrap();
+            let mut s = rx.recv().await.unwrap();
+            assert_eq!(s.remote_public_key, b.key());
+            c.stream.write(&[n; 10000]).await.unwrap();
+            assert_eq!(s.stream.read().await.unwrap().unwrap(), vec![n; 10000]);
+            streams.push((c, s));
+        }
+        a.stop().await;
+        b.stop().await;
+        root.destroy().await.unwrap();
+    })
+    .await
+    .unwrap()
+}
+
+use hypertella::{
+    config::{Mode, Profile},
+    node::Node,
+};
+use std::{fs, path::Path};
+fn profile(
+    root: &Path,
+    name: &str,
+    mode: Mode,
+    bootstrap: String,
+    upstream: Option<&Node>,
+) -> Profile {
+    let mut p = Profile::load(&root.join(name).join("hypertella.json")).unwrap();
+    let cfg = &mut p.doc.config;
+    cfg.bootstrap = Some(vec![bootstrap]);
+    cfg.mode = mode;
+    cfg.max_ultrapeer_connections = Some(1);
+    if let Some(n) = upstream {
+        p.doc.state.peers.push(hex::encode(n.router.local))
+    }
+    p.save().unwrap();
+    p
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn routed_search_and_http() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let rt = libudx::UdxRuntime::new().unwrap();
+        let mut cfg = HyperDhtConfig::default();
+        cfg.dht.host = "127.0.0.1".into();
+        cfg.dht.firewalled = false;
+        let (_, root, _) = spawn(&rt, cfg).await.unwrap();
+        let bs = format!("127.0.0.1:{}", root.local_port().await.unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut nodes = vec![];
+        let bytes: Vec<u8> = (0..1500000).map(|i| (i % 251) as u8).collect();
+        for (name, mode, parent) in [
+            ("left", Mode::Ultra, None),
+            ("right", Mode::Ultra, Some(0)),
+            ("seeker", Mode::Leaf, Some(0)),
+            ("source", Mode::Leaf, Some(1)),
+            ("unrelated", Mode::Leaf, Some(1)),
+        ] {
+            let p = profile(dir, name, mode, bs.clone(), parent.map(|i| &nodes[i]));
+            if name == "source" {
+                fs::write(p.shared.join("needle.bin"), &bytes).unwrap()
+            }
+            if name == "unrelated" {
+                fs::write(p.shared.join("haystack.txt"), b"haystack").unwrap()
+            }
+            nodes.push(Node::start(p).await.unwrap());
+            for _ in 0..12 {
+                pump(&mut nodes).await;
+            }
+        }
+        for _ in 0..100 {
+            pump(&mut nodes).await;
+            if nodes[0].router.peers.len() == 2 && nodes[1].router.peers.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|n| n.router.peers.len())
+                .collect::<Vec<_>>(),
+            [2, 3, 1, 1, 1]
+        );
+        let source = nodes[3].router.local;
+        // The outgoing TTL at the first ultrapeer will be one. It must
+        // already have the remote aggregate, including the source leaf.
+        for _ in 0..150 {
+            if nodes[0]
+                .router
+                .peers
+                .values()
+                .any(|p| p.ultra && p.table.matches(&hypertella::qrp::words("needle")))
+            {
+                break;
+            }
+            pump(&mut nodes).await;
+        }
+        let search = nodes[2].router.search("needle", 2).unwrap();
+        for _ in 0..150 {
+            let logs = pump(&mut nodes).await;
+            assert!(
+                !logs[4].contains("QUERY_RECEIVED"),
+                "unrelated leaf saw query"
+            );
+            if !nodes[2].router.searches[0].hits.is_empty() {
+                break;
+            }
+        }
+        let seeker = &mut nodes[2];
+        let s = &seeker.router.searches[0];
+        assert_eq!(s.number, search);
+        assert_eq!(s.hits.len(), 1);
+        let hit = s.hits[0].clone();
+        assert_eq!(hit.public_key, hex::encode(source));
+        assert_eq!(hit.query_hops, 3);
+        let partial = dir.join("partial.bin");
+        fs::write(&partial, &bytes[..12345]).unwrap();
+        let id = seeker
+            .queue
+            .enqueue(&seeker.profile, hit, Some(&partial))
+            .unwrap();
+        seeker.queue.action(&id, "pause").await.unwrap();
+        seeker.queue.action(&id, "resume").await.unwrap();
+        let (left, right) = nodes.split_at_mut(3);
+        let (listing, _) = tokio::join!(left[2].browse(source), async {
+            for _ in 0..50 {
+                pump(right).await;
+            }
+        });
+        listing.unwrap();
+        assert_eq!(nodes[2].router.searches[1].hits.len(), 1);
+        for _ in 0..300 {
+            pump(&mut nodes).await;
+            if nodes[2].queue.store.jobs[0].status == "complete" {
+                break;
+            }
+        }
+        let j = &nodes[2].queue.store.jobs[0];
+        assert_eq!(j.status, "complete", "{:?}", j.error);
+        assert!(fs::read(&partial).unwrap() == bytes);
+        assert_eq!(nodes[2].router.peers.len(), 1);
+        for n in &mut nodes {
+            n.stop().await.unwrap()
+        }
+        root.destroy().await.unwrap();
+    })
+    .await
+    .unwrap()
+}
+async fn pump(nodes: &mut [Node]) -> Vec<String> {
+    let mut logs = vec![];
+    for (i, n) in nodes.iter_mut().enumerate() {
+        let log = n.tick().await.unwrap().join(" ");
+        if !log.is_empty() {
+            eprintln!("{i} {log}")
+        }
+        logs.push(log)
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    logs
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn auto_discovery_qrp_updates_and_restart() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let rt = libudx::UdxRuntime::new().unwrap();
+        let mut cfg = HyperDhtConfig::default();
+        cfg.dht.host = "127.0.0.1".into();
+        cfg.dht.firewalled = false;
+        let (_, root, _) = spawn(&rt, cfg).await.unwrap();
+        let bs = format!("127.0.0.1:{}", root.local_port().await.unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let a = profile(tmp.path(), "alice", Mode::Auto, bs.clone(), None);
+        let b = profile(tmp.path(), "bob", Mode::Auto, bs, None);
+        let mut nodes = vec![Node::start(a).await.unwrap()];
+        for _ in 0..40 {
+            pump(&mut nodes).await;
+        }
+        assert!(nodes[0].router.ultra);
+        nodes.push(Node::start(b).await.unwrap());
+        for _ in 0..150 {
+            pump(&mut nodes).await;
+            if nodes.iter().all(|n| n.router.peers.len() == 1) {
+                break;
+            }
+        }
+        assert!(!nodes[1].router.ultra);
+        assert_eq!(nodes[0].router.peers.len(), 1);
+        fs::write(nodes[1].profile.shared.join("spaces here.txt"), b"abcd").unwrap();
+        nodes[1].rescan().await.unwrap();
+        let terms = hypertella::qrp::words("spaces");
+        for _ in 0..100 {
+            pump(&mut nodes).await;
+            if nodes[0].router.aggregate.matches(&terms) {
+                break;
+            }
+        }
+        assert!(nodes[0].router.aggregate.matches(&terms));
+        nodes[0].router.search("spaces", 3).unwrap();
+        for _ in 0..100 {
+            pump(&mut nodes).await;
+            if !nodes[0].router.searches[0].hits.is_empty() {
+                break;
+            }
+        }
+        let alice = &mut nodes[0];
+        let h = alice.router.searches[0].hits[0].clone();
+        let key = alice.router.local;
+        let config = alice.profile.file.clone();
+        let id = alice.queue.enqueue(&alice.profile, h, None).unwrap();
+        alice.queue.action(&id, "pause").await.unwrap();
+        alice.stop().await.unwrap();
+        nodes[0] = Node::start(Profile::load(&config).unwrap()).await.unwrap();
+        assert_eq!(nodes[0].router.local, key);
+        assert_eq!(nodes[0].queue.store.jobs[0].status, "paused");
+        nodes[0].queue.action(&id, "resume").await.unwrap();
+        for _ in 0..200 {
+            pump(&mut nodes).await;
+            if nodes[0].queue.store.jobs[0].status == "complete" {
+                break;
+            }
+        }
+        let job = &nodes[0].queue.store.jobs[0];
+        assert_eq!(job.status, "complete", "{:?}", job.error);
+        assert_eq!(fs::read(&job.dest_path).unwrap(), b"abcd");
+        assert!(!job.incomplete_path.exists());
+        let bob = nodes[1].router.local;
+        nodes[0].block(bob, true).await.unwrap();
+        assert!(nodes[0].connect(bob).is_err());
+        assert!(nodes[0].browse(bob).await.is_err());
+        assert!(nodes[0].router.peers.is_empty());
+        for n in &mut nodes {
+            n.stop().await.unwrap()
+        }
+        root.destroy().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

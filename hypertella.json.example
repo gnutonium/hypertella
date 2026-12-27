@@ -1,0 +1,20 @@
+{
+  "config": {
+    "dataDir": ".",
+    "downloadsDir": "downloads",
+    "incompleteDownloadsDir": "incomplete",
+    "mode": "auto",
+    "maxConnections": 140,
+    "maxLeafConnections": 100,
+    "blockedKeys": [],
+    "monitorIgnoreEvents": [],
+    "downloadQueueSize": 6,
+    "downloadMaxActivePerHost": 2,
+    "downloadRetryLimit": 10,
+    "downloadRetryBackoffSec": 60,
+    "downloadIdleTimeoutMs": 60000,
+    "verifyDownloads": true,
+    "rescanSharesSec": 30,
+    "connectTimeoutMs": 20000
+  }
+}

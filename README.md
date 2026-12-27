@@ -1,49 +1,52 @@
-# Gnutonium
+# Hypertella
 
-<img src="logo.png" alt="Gnutonium logo" width="520">
+![Remember Gnutella? Well it's back, in HyperDHT form!](docs/pog.jpg)
 
-Gnutonium is a terminal client for the [Gnutella](https://rickcarlino.com/notes/p2p/gnutella-explanation.html) P2P network.
+Hypertella is a command-line file sharing client for Windows, macOS, and Linux. Search by filename or SHA-1 URN, browse a peer’s collection, and resume downloads across restarts.
 
-**Get started** · [Windows](QUICKSTART.md#windows) · [macOS](QUICKSTART.md#macos) · [Linux](QUICKSTART.md#linux) · [npm](QUICKSTART.md#install-with-npm) · [All releases](https://github.com/gnutonium/Gnutonium/releases)
+It’s a fork of [Gnutonium](https://github.com/gnutonium/Gnutonium) that runs a subset of Gnutella over [HyperDHT](https://github.com/holepunchto/hyperdht). Hypertella peers form their own network. Classic Gnutella clients can’t join it.
 
-[![Gnutonium showing download progress, speed and time remaining](status-screenshot.png)](CLI.md#status-panel)
+## Install
 
+With [Rust](https://rustup.rs/) installed, run this from the checkout.
 
-## LOOKING FOR THE DESKTOP VERSION? 👀
-
-This repository is for the CLI version of the app and the shared library.
-
-If you are looking for the Desktop version, please see [Gnutonium Desktop](https://github.com/gnutonium/Gnutonium-Desktop)
-
-<center>
-  <a href="https://github.com/gnutonium/Gnutonium-Desktop">
-    <img alt="Gnutonium Desktop Screenshot" src="./desktop.png" />
-  </a>
-</center>
-
-
-## Search and download
-
-Once you're connected, type `search` followed by a few words from the filename. Give the network a few seconds to respond, then type `results`.
-
-For example, a community Linux project might share its server and desktop installers on Gnutella.
-
-```text
-[01/03 000] search linux iso
-q1: "linux iso"
-
-[01/03 002] results
-q1: "linux iso"
-No      Size  File
---  --------  ---------------------------------
- 1    1.2 gb  community-linux-server-amd64.iso
- 2    2.4 gb  community-linux-desktop-amd64.iso
+```sh
+cargo install --locked --path .
 ```
 
-Type `download 2` for the desktop installer or `download 1,2` for both. Use `downloads` to check progress. Finished files go in `downloads/`.
+To build a standalone executable without installing it, run `cargo build --release --locked`. The executable is `target/release/hypertella` on macOS and Linux or `target\release\hypertella.exe` on Windows.
 
-## Share your files
+## Choose what to share
 
-**Gnutonium shares the contents of `downloads/` by default, including finished downloads.** To share your own files, copy them into that folder and type `rescan`. Move files out and run `rescan` again to stop sharing them.
+**Everything in the downloads folder is shared, including completed downloads.** Start in a fresh directory and run `hypertella init`. Open `hypertella.json` to change `config.downloadsDir` before connecting. Keep this file private. Its seed controls your identity.
 
-[Quickstart](QUICKSTART.md) · [Download monitor](CLI.md#status-panel) · [Command guide](CLI.md) · [TypeScript library](DEVELOPER.md) · [GPL v3](LICENSE)
+Put a file in `downloads/`, then run `hypertella`. Type `shares` to check the list. Use `rescan` after adding or removing files, or wait for the next scan.
+
+## Find a file
+
+Type `peers` at the prompt. Once you have a connection, start a search and give peers a few seconds to reply.
+
+```text
+search linux iso
+results
+```
+
+If result 1 looks promising, inspect it and queue the download.
+
+```text
+info 1
+download 1
+downloads
+```
+
+Use `pause d1` and `resume d1` to manage the first download. Run `hypertella status` in a second terminal to watch progress. Type `quit` at the main prompt to save and exit.
+
+## Try it with a friend
+
+If the network is quiet, one of you can set `config.mode` to `"ultra"` before starting. Run `status` at that client’s prompt and share the **public key**. The other person can use `connect <key>`, then `peers` and `browse p1` with the peer ID shown. Run `results` to see their files.
+
+To try both sides on one machine, start two clients with different profiles, such as `hypertella --config alice/hypertella.json` and `hypertella --config bob/hypertella.json`.
+
+HyperDHT discovers ultrapeers and opens encrypted streams using public keys. Ultrapeers route searches and use query routing tables to spare leaves unrelated traffic. File transfers go directly to the source over HTTP/1.1. Peers can see the queries they receive and the files you share.
+
+[Commands and settings](CLI.md) · [Protocol](DEVELOPER.md) · [Building and testing](CONTRIBUTING.md) · [GPL v3](LICENSE)
