@@ -12,8 +12,8 @@ esac
 version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
 test "$("$build/$binary" --version | tr -d '\r')" = "hypertella $version"
 mkdir -p dist
-if [[ "$binary" == *.exe ]]; then
-  cp "$build/$binary" "dist/hypertella-$platform.exe"
-else
-  tar -czf "dist/hypertella-$platform.tar.gz" CLI.md LICENSE -C "$build" "$binary"
-fi
+case "$platform" in
+  windows-*) cp "$build/$binary" "dist/hypertella-$platform.exe" ;;
+  linux-*) cp "$build/$binary" "dist/hypertella-$platform" ;;
+  macos-*) tar -czf "dist/hypertella-$platform.tar.gz" CLI.md LICENSE -C "$build" "$binary" ;;
+esac

@@ -8,13 +8,13 @@ It’s a fork of [Gnutonium](https://github.com/gnutonium/Gnutonium) that runs a
 
 ## Download
 
-Choose your operating system and processor. Windows downloads are ready-to-run executables. macOS and Linux downloads are tar.gz archives. No Rust installation is required.
+Choose your operating system and processor. Windows and Linux downloads are single executables. The macOS archives preserve executable permissions. No Rust installation is required.
 
 | System | Intel or AMD (x64) | ARM64 |
 | --- | --- | --- |
 | Windows | [Windows x64 · EXE](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-windows-x64.exe) | [Windows ARM64 · EXE](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-windows-arm64.exe) |
 | macOS | [Intel Mac · tar.gz](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-macos-x64.tar.gz) | [Apple silicon · tar.gz](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-macos-arm64.tar.gz) |
-| Linux | [Linux x64 · tar.gz](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-linux-x64.tar.gz) | [Linux ARM64 · tar.gz](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-linux-arm64.tar.gz) |
+| Linux | [Linux x64 · binary](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-linux-x64) | [Linux ARM64 · binary](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-linux-arm64) |
 
 - **Windows** — Check **Settings → System → About → System type**. Choose x64 for an x64-based processor or ARM64 for an ARM-based processor.
 - **macOS** — Open **Apple menu → About This Mac**. Choose Apple silicon for an M-series chip or Intel Mac for an Intel processor.
@@ -26,7 +26,14 @@ Choose your operating system and processor. Windows downloads are ready-to-run e
 
 **Windows** — Save the EXE in a fresh folder and open PowerShell there. Run `.\hypertella-windows-x64.exe init` or `.\hypertella-windows-arm64.exe init`. You can rename the file to `hypertella.exe` for a shorter command.
 
-**macOS and Linux** — Extract the archive into a fresh folder, open a terminal there and run `./hypertella init`.
+**Linux** — Save the binary in a fresh directory and open a terminal there. For ARM64, replace `x64` with `arm64` in both commands.
+
+```sh
+chmod +x hypertella-linux-x64
+./hypertella-linux-x64 init
+```
+
+**macOS** — Extract the archive into a fresh folder, open a terminal there and run `./hypertella init`.
 
 The client keeps its profile in the current directory by default. Use `--config` to choose another location.
 

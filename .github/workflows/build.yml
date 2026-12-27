@@ -77,11 +77,11 @@ jobs:
         run: |
           set -euo pipefail
           for arch in x64 arm64; do
-            for os in linux macos; do
-              tar -tzf "hypertella-$os-$arch.tar.gz" | grep -Fx hypertella
-            done
-            test -s "hypertella-windows-$arch.exe"
+            tar -tzf "hypertella-macos-$arch.tar.gz" | grep -Fx hypertella
+            file "hypertella-linux-$arch" | grep -E 'static(-pie|ally) linked'
           done
+          file hypertella-linux-x64 | grep -F x86-64
+          file hypertella-linux-arm64 | grep -i aarch64
           file hypertella-windows-x64.exe | grep -F x86-64
           file hypertella-windows-arm64.exe | grep -Ei 'aarch64|arm64'
           sha256sum hypertella-* > SHA256SUMS
