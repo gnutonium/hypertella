@@ -8,11 +8,11 @@ It’s a fork of [Gnutonium](https://github.com/gnutonium/Gnutonium) that runs a
 
 ## Download
 
-Choose your operating system and processor. Each archive contains a standalone executable, the command guide and the license. No Rust installation is required.
+Choose your operating system and processor. Windows downloads are ready-to-run executables. macOS and Linux downloads are tar.gz archives. No Rust installation is required.
 
 | System | Intel or AMD (x64) | ARM64 |
 | --- | --- | --- |
-| Windows | [Windows x64 · ZIP](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-windows-x64.zip) | [Windows ARM64 · ZIP](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-windows-arm64.zip) |
+| Windows | [Windows x64 · EXE](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-windows-x64.exe) | [Windows ARM64 · EXE](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-windows-arm64.exe) |
 | macOS | [Intel Mac · tar.gz](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-macos-x64.tar.gz) | [Apple silicon · tar.gz](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-macos-arm64.tar.gz) |
 | Linux | [Linux x64 · tar.gz](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-linux-x64.tar.gz) | [Linux ARM64 · tar.gz](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-linux-arm64.tar.gz) |
 
@@ -24,7 +24,11 @@ Choose your operating system and processor. Each archive contains a standalone e
 
 ## Run it
 
-Extract the archive into a fresh folder and open a terminal there. On Windows, run `.\hypertella.exe init` in PowerShell. On macOS or Linux, run `./hypertella init`. You can also put the executable on your `PATH` to use `hypertella` from any folder.
+**Windows** — Save the EXE in a fresh folder and open PowerShell there. Run `.\hypertella-windows-x64.exe init` or `.\hypertella-windows-arm64.exe init`. You can rename the file to `hypertella.exe` for a shorter command.
+
+**macOS and Linux** — Extract the archive into a fresh folder, open a terminal there and run `./hypertella init`.
+
+The client keeps its profile in the current directory by default. Use `--config` to choose another location.
 
 ## Choose what to share
 

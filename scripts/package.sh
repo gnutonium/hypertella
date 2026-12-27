@@ -12,12 +12,8 @@ esac
 version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
 test "$("$build/$binary" --version | tr -d '\r')" = "hypertella $version"
 mkdir -p dist
-stage=$(mktemp -d dist/package.XXXXXXXX)
-trap 'rm -rf -- "$stage"' EXIT
-cp "$build/$binary" CLI.md LICENSE "$stage/"
 if [[ "$binary" == *.exe ]]; then
-  export STAGE="$stage" ARCHIVE="dist/hypertella-$platform.zip"
-  pwsh -NoProfile -Command 'Compress-Archive -Path "$env:STAGE/*" -DestinationPath $env:ARCHIVE -Force -ErrorAction Stop'
+  cp "$build/$binary" "dist/hypertella-$platform.exe"
 else
-  tar -czf "dist/hypertella-$platform.tar.gz" -C "$stage" "$binary" CLI.md LICENSE
+  tar -czf "dist/hypertella-$platform.tar.gz" CLI.md LICENSE -C "$build" "$binary"
 fi
