@@ -4,7 +4,7 @@ use crate::{
     qrp::Table,
     routing::Capacity,
     transfer::{self, read, send},
-    transport::{Connection, Key, Transport},
+    transport::{Connection, Key, Relays, Transport, transfer_limits},
     wire::{self, ERROR, HELLO, ROUTE, VERSION},
 };
 use anyhow::{Context, Result, ensure};
@@ -15,7 +15,6 @@ pub enum Event {
     Open {
         ultra: bool,
         capacity: Capacity,
-        hint: Option<Key>,
         out: mpsc::Sender<Vec<u8>>,
         table: Table,
         published: Table,
@@ -32,7 +31,7 @@ pub struct Session {
     pub ultra: bool,
     pub capacity: Capacity,
     pub rotate: bool,
-    pub hint: Option<Key>,
+    pub relays: Relays,
     pub advertised: Table,
     pub cfg: Config,
     pub tx: Events,
@@ -46,17 +45,6 @@ fn role(data: &[u8]) -> Result<(bool, Capacity)> {
     };
     ensure!(role == 1 || leaves == 0, "leaf advertised leaf slots");
     Ok((role == 1, Capacity { leaves, mesh }))
-}
-fn initial(data: &[u8]) -> Result<(bool, Capacity, Option<Key>)> {
-    let (header, extra) = data.split_at_checked(5).context("short hello")?;
-    let (ultra, cap) = role(header)?;
-    let hint = if extra.is_empty() {
-        None
-    } else {
-        ensure!(ultra, "leaf sent referral");
-        Some(extra.try_into()?)
-    };
-    Ok((ultra, cap, hint))
 }
 fn table(data: &[u8]) -> Result<Table> {
     Table::decode(
@@ -86,24 +74,22 @@ impl Session {
             let wait = self.cfg.wait();
             let mut conn = match incoming {
                 Some(c) => c,
-                None => net.connect(key, wait).await?,
+                None => net.connect_search(key, wait, &self.relays).await?,
             };
-            let mut greeting = hello(self.ultra, self.capacity).to_vec();
-            if let Some(hint) = self.hint {
-                greeting.extend(hint)
-            }
+            let greeting = hello(self.ultra, self.capacity);
             if outbound {
                 send(&mut conn, &greeting, wait).await?
             }
             let first = read(&mut conn, wait).await?;
             if !outbound && first.first() != Some(&HELLO) {
+                transfer_limits(&conn);
                 let result =
                     transfer::serve(&mut conn, first, catalog, self.local, self.cfg.idle()).await;
                 let _ = timeout(wait, conn.stream.shutdown()).await;
                 return result;
             }
             drop(catalog);
-            let (ultra, cap, hint) = initial(&first)?;
+            let (ultra, cap) = role(&first)?;
             ensure!(self.ultra || ultra, "leaf-to-leaf session");
             if !outbound {
                 let full = if ultra {
@@ -118,20 +104,14 @@ impl Session {
                 }
                 send(&mut conn, &greeting, wait).await?
             }
-            self.search(conn, ultra, cap, hint).await
+            self.search(conn, ultra, cap).await
         }
         .await;
         let _ = self
             .emit(Event::Closed(result.err().map(|e| e.to_string())))
             .await;
     }
-    async fn search(
-        &self,
-        mut conn: Connection,
-        ultra: bool,
-        capacity: Capacity,
-        hint: Option<Key>,
-    ) -> Result<()> {
+    async fn search(&self, mut conn: Connection, ultra: bool, capacity: Capacity) -> Result<()> {
         let wait = self.cfg.wait();
         if ultra {
             send(&mut conn, &publish(&self.advertised), wait).await?
@@ -145,7 +125,6 @@ impl Session {
         self.emit(Event::Open {
             ultra,
             capacity,
-            hint,
             out,
             table: initial,
             published: self.advertised.clone(),
@@ -200,9 +179,8 @@ mod tests {
         assert!(role(&hello(false, cap)).is_err());
         let mut greeting = hello(true, cap).to_vec();
         greeting.extend([8; 32]);
-        assert_eq!(initial(&greeting).unwrap().2, Some([8; 32]));
-        greeting.pop();
-        assert!(initial(&greeting).is_err());
+        assert!(role(&greeting).is_err());
+        assert!(role(&greeting[..4]).is_err());
         assert!(table(&[wire::QUERY]).is_err());
         let mut t = Table::default();
         t.add("hello");

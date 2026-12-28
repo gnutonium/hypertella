@@ -71,7 +71,10 @@ pub async fn serve(
     if start + len > share.offer.file_size {
         return send(c, &[ERROR, 3], idle).await;
     }
-    let Ok(file) = share.open(&library.root) else {
+    let Some(file) = library
+        .copies(&hash)
+        .find_map(|copy| copy.open(&library.root).ok())
+    else {
         return send(c, &[ERROR, 2], idle).await;
     };
     drop(library);

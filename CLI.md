@@ -17,13 +17,14 @@ Type these commands at the Hypertella prompt. Press **Enter** to run a command. 
 | `search linux iso` | A new search, such as `q1`. You can also use `query linux iso`. |
 | `queries` | Open searches and how many matches each has. |
 | `results` | Files grouped by search, with a number beside each file. |
+| `sources 2` | All known filenames, result numbers and source keys for the same file across open searches and browses. |
 | `results q1` | Just the files from search `q1`. |
 | `info 2` | The size, source and other details of result 2. |
 | `magnet 2` | A magnet link for result 2. |
 | `clear q1` | Close search `q1` and remove its results. |
 | `clear` | Close all searches. Downloads keep running. |
 
-Search by words or by a complete `urn:sha256:<64 hex digits>`. The `shares` and `info` commands display these identifiers. Word searches match parts of words in filenames and folder names. Every search term must match the same relative path. For example, `search cafe tan` matches `Café/Tango.mp3`. A search starts nearby and expands after roughly one and three seconds if fewer than ten results have arrived. It samples the network, so repeating a rare search may find different sources. `clear q1` cancels later rounds.
+Search by words or by a complete `urn:sha256:<64 hex digits>`. The `shares` and `info` commands display these identifiers. Word searches match parts of words in filenames and folder names. Every search term must match the same relative path. For example, `search cafe tan` matches `Café/Tango.mp3`. A search starts nearby and expands after roughly one and three seconds if fewer than ten distinct files have arrived. An exact hash search counts distinct peers instead. It samples the network, so repeating a rare search may find different sources. `clear q1` cancels later rounds.
 
 If you have no peers yet, wait for a connection and repeat your search. Once you see a search ID, you can run `results` again as more replies arrive.
 
@@ -43,13 +44,16 @@ Use the **result number** to start a download. Hypertella gives the download its
 
 | Command | What it does |
 | --- | --- |
-| `download 2` | Queue result 2. |
+| `download 2` | Queue result 2 or reuse its unfinished default download. |
+| `download-copy 2` | Start a separate download under the selected filename. |
 | `downloads` | List downloads with their IDs, progress and status. |
 | `info d1` | Show the save location, sources and any errors for download `d1`. |
 | `pause d1` | Stop temporarily and keep the partial file. |
 | `resume d1` | Continue a paused download or retry a failed one. |
 | `clear complete` | Remove finished downloads from the list and keep the files. |
 | `remove d1` | Remove the download and delete its incomplete file, if any. |
+
+Results with identical SHA-256 and size share a row. Use `sources 2` to see alternate names. If their result numbers are 2, 7 and 9, `download-copy 2,7,9` saves three files. A job tries one peer at a time and can resume from another matching source. To find more peers, run `info 2` and search for the full SHA-256 URN. New replies automatically supply matching jobs with more sources.
 
 **Removing a download deletes unfinished work immediately.** Use `pause` if you want to continue later. `clear d1` does the same thing as `remove d1`.
 
@@ -61,7 +65,9 @@ Finished files normally go in `downloads`. To pick a different name or folder fo
 download 2 "Images/Linux desktop.iso"
 ```
 
-Relative paths start in the directory where you launched Hypertella. Choose a new filename unless you're resuming the same file. Hypertella accepts an existing file only if it’s a regular file with a single link, smaller than the expected download and unused by other jobs. **Removing the unfinished job deletes that file.** If verification fails, resuming deletes it and starts the download from scratch.
+Relative paths start in the directory where you launched Hypertella. Choose a new filename unless you're resuming the same file. Hypertella accepts an existing file only if it’s a regular file with a single link, smaller than the expected download and unused by other jobs. **Removing the unfinished job deletes that file.** If verification fails, resuming clears its contents and starts the download from scratch.
+
+Hypertella records the file’s identity. If another file takes its place, removing the job leaves the replacement alone. If a queue from an earlier version lacks that record, Hypertella leaves the existing partial untouched. To continue, check the partial, remove the old job, then download the same result using the partial’s path.
 
 ### Work with several items at once
 

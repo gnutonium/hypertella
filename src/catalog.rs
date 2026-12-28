@@ -16,48 +16,9 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-// Compare open file identities and reject hard links on each supported OS.
-#[cfg(unix)]
-fn identity(f: &File) -> Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = f.metadata()?;
-    ensure!(m.nlink() == 1, "multiple file links");
-    Ok((m.dev(), m.ino()))
-}
-#[cfg(windows)]
-fn identity(f: &File) -> Result<(u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // SAFETY: the handle lives through the call. Windows initializes info on success.
-    let info = unsafe {
-        if GetFileInformationByHandle(f.as_raw_handle(), info.as_mut_ptr()) == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        info.assume_init()
-    };
-    ensure!(info.nNumberOfLinks == 1, "multiple file links");
-    Ok((
-        info.dwVolumeSerialNumber.into(),
-        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-    ))
-}
-pub fn checked_file(path: &Path, append: bool) -> Result<File> {
-    ensure!(
-        path.symlink_metadata()?.is_file(),
-        "expected a regular file"
-    );
-    let f = File::options().read(true).append(append).open(path)?;
-    ensure!(
-        f.metadata()?.is_file()
-            && path.symlink_metadata()?.is_file()
-            && identity(&f)? == identity(&File::open(path)?)?,
-        "file changed"
-    );
-    Ok(f)
-}
+pub use crate::files::checked_file;
+use crate::files::{FileId, identity};
+
 pub fn digest(f: File) -> Result<Hash> {
     hash_file(f, |_| Ok(()))
 }
@@ -79,6 +40,7 @@ fn hash_file(mut f: File, mut update: impl FnMut(usize) -> Result<()>) -> Result
 #[serde(rename_all = "camelCase")]
 struct Entry {
     rel: PathBuf,
+    identity: FileId,
     size: u64,
     mtime_ns: u128,
     #[serde(with = "crate::config::hash_hex")]
@@ -87,6 +49,7 @@ struct Entry {
 #[derive(Serialize, Deserialize, Default)]
 struct Index {
     version: u8,
+    root: PathBuf,
     files: Vec<Entry>,
 }
 fn timestamp(f: &File) -> Result<u128> {
@@ -99,6 +62,7 @@ pub struct Share {
     pub offer: Offer,
     entry: Entry,
     terms: Vec<String>,
+    previous_copy: Option<usize>,
 }
 impl Share {
     pub fn matches(&self, q: &Query) -> bool {
@@ -114,6 +78,7 @@ impl Share {
         let f = checked_file(&path, false)?;
         ensure!(
             path.canonicalize()? == path
+                && identity(&f)? == self.entry.identity
                 && timestamp(&f)? == self.entry.mtime_ns
                 && f.metadata()?.len() == self.offer.file_size,
             "share changed"
@@ -194,6 +159,11 @@ impl Catalog {
     pub fn lookup(&self, hash: &Hash) -> Option<&Arc<Share>> {
         self.by_hash.get(hash).map(|&i| &self.files[i])
     }
+    pub(crate) fn copies(&self, hash: &Hash) -> impl Iterator<Item = &Arc<Share>> {
+        std::iter::successors(self.lookup(hash), |s| {
+            s.previous_copy.map(|i| &self.files[i])
+        })
+    }
     pub fn scan(root: PathBuf, index: PathBuf) -> Result<Self> {
         Self::build(root, index, |_, _, _, _| true)
     }
@@ -210,7 +180,10 @@ impl Catalog {
             catalog.root.canonicalize()? == catalog.root,
             "shared directory changed"
         );
-        let old: Index = read_json(&index).unwrap_or_default();
+        let old = read_json::<Index>(&index)
+            .ok()
+            .filter(|old| old.version == 2 && old.root == catalog.root)
+            .unwrap_or_default();
         let cached: HashMap<_, _> = old.files.iter().map(|e| (&e.rel, e)).collect();
         let mut paths = vec![];
         let mut dirs = vec![catalog.root.clone()];
@@ -253,13 +226,14 @@ impl Catalog {
             let Ok(f) = checked_file(&path, false) else {
                 continue;
             };
+            let id = identity(&f)?;
             let size = f.metadata()?.len();
             let Ok(mtime_ns) = timestamp(&f) else {
                 continue;
             };
             let sha256 = match cached
                 .get(&rel)
-                .filter(|e| e.size == size && e.mtime_ns == mtime_ns && old.version == 1)
+                .filter(|e| e.identity == id && e.size == size && e.mtime_ns == mtime_ns)
             {
                 Some(e) => e.sha256,
                 None => match hash_file(f.try_clone()?, |n| {
@@ -282,7 +256,8 @@ impl Catalog {
                 catalog.table.add(word)
             }
             catalog.table.set(hash_slot(sha256));
-            catalog.by_hash.insert(sha256, catalog.files.len());
+            // Link duplicates in the file list without allocating a vector for each unique hash.
+            let previous_copy = catalog.by_hash.insert(sha256, catalog.files.len());
             let offer = Offer {
                 file_size: size,
                 file_name: file_name.into(),
@@ -292,15 +267,18 @@ impl Catalog {
                 offer,
                 entry: Entry {
                     rel,
+                    identity: id,
                     size,
                     mtime_ns,
                     sha256,
                 },
                 terms,
+                previous_copy,
             }));
         }
         let mut next = Index {
-            version: 1,
+            version: 2,
+            root: catalog.root.clone(),
             files: catalog.files.iter().map(|s| s.entry.clone()).collect(),
         };
         if cancelled {
@@ -311,7 +289,7 @@ impl Catalog {
             let tail = old.files.partition_point(|e| e.rel <= last.rel);
             next.files.extend_from_slice(&old.files[tail..]);
         }
-        if old.version != 1 || old.files != next.files {
+        if old.version != next.version || old.files != next.files {
             save_json(&index, &next)?
         }
         Ok(catalog)

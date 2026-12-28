@@ -36,7 +36,10 @@ pub struct SearchInfo {
     pub number: u64,
     pub text: String,
     pub status: &'static str,
+    /// Number of distinct (SHA-256, size) pairs.
     pub results: usize,
+    /// Individual offers, including alternate names and peers.
+    pub offers: usize,
 }
 
 /// A submitted operation. Poll once per frame with [Self::try_recv], use
@@ -255,11 +258,25 @@ impl Client {
                     number: s.number,
                     text: s.text.clone(),
                     status: s.status,
-                    results: s.hits.len(),
+                    results: s.file_count(),
+                    offers: s.hits.len(),
                 })
                 .collect())
         })
     }
+    /// One row per file with all of its names and source keys in arrival order.
+    pub fn grouped_results(&self, search: u64) -> Request<Vec<crate::ResultGroup>> {
+        self.call(move |n| {
+            let s = n
+                .router
+                .searches
+                .iter()
+                .find(|s| s.number == search)
+                .context("unknown search")?;
+            Ok(crate::results::group(&s.hits))
+        })
+    }
+    /// All individual offers. Result numbers remain stable when more sources arrive.
     pub fn results(&self, search: u64) -> Request<Vec<Hit>> {
         self.call(move |n| {
             Ok(n.router
@@ -287,14 +304,39 @@ impl Client {
                 .collect())
         })
     }
+    /// All known names and peers for the selected file across open searches.
+    pub fn sources(&self, number: u64) -> Request<Vec<Hit>> {
+        self.call(move |n| {
+            let selected = hit(n, number)?;
+            let mut seen = std::collections::HashSet::new();
+            Ok(std::iter::once(&selected)
+                .chain(n.router.searches.iter().flat_map(|s| &s.hits))
+                .filter(|h| {
+                    h.offer.sha256 == selected.offer.sha256
+                        && h.offer.file_size == selected.offer.file_size
+                })
+                .filter(|h| seen.insert((&h.public_key, &h.offer.file_name)))
+                .cloned()
+                .collect())
+        })
+    }
     pub fn result(&self, number: u64) -> Request<Hit> {
         self.call(move |n| hit(n, number))
     }
     /// Enqueue by result number. None uses the shared downloads directory.
     pub fn download(&self, number: u64, destination: Option<PathBuf>) -> Request<String> {
+        self.enqueue(number, destination, false)
+    }
+    /// Always create a separate job, using the selected offer's filename.
+    pub fn download_copy(&self, number: u64) -> Request<String> {
+        self.enqueue(number, None, true)
+    }
+    fn enqueue(&self, number: u64, destination: Option<PathBuf>, copy: bool) -> Request<String> {
         self.call(move |n| {
             let result = hit(n, number)?;
-            n.queue.enqueue(&n.profile, result, destination.as_deref())
+            let known = n.router.searches.iter().flat_map(|s| &s.hits);
+            n.queue
+                .enqueue_with_sources(&n.profile, result, destination.as_deref(), copy, known)
         })
     }
     pub fn downloads(&self) -> Request<Vec<Job>> {

@@ -2,6 +2,7 @@
 use super::widgets::mark;
 use anyhow::{Result, ensure};
 use eframe::egui::{Context, ViewportCommand};
+use std::time::{Duration, Instant};
 use x11rb::{
     connection::Connection,
     protocol::{Event, xproto::*},
@@ -10,27 +11,73 @@ use x11rb::{
 };
 
 pub struct Tray {
+    window: Window,
+    panel: Option<Panel>,
+    retry: Instant,
+    minimized: bool,
+}
+
+impl Tray {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let window = match cc.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Xlib(h) => h.window.try_into().ok()?,
+            RawWindowHandle::Xcb(h) => h.window.get(),
+            _ => return None,
+        };
+        Some(Self {
+            window,
+            panel: None,
+            retry: Instant::now(),
+            minimized: false,
+        })
+    }
+    pub fn docked(&self) -> bool {
+        self.panel.as_ref().is_some_and(Panel::docked)
+    }
+    pub fn toggle(&mut self, ctx: &Context) {
+        if let Some(panel) = &mut self.panel {
+            panel.toggle(ctx);
+        }
+    }
+    pub fn poll(&mut self, ctx: &Context) {
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        let just_minimized = minimized && !self.minimized;
+        self.minimized = minimized;
+        if self.panel.is_none() && Instant::now() >= self.retry {
+            self.retry = Instant::now() + Duration::from_secs(3);
+            self.panel = Panel::connect().ok();
+        }
+        if let Some(panel) = &mut self.panel
+            && panel.poll(ctx, self.window, just_minimized).is_err()
+        {
+            panel.restore(ctx);
+            self.panel = None;
+        }
+    }
+}
+
+struct Panel {
+    selection: Atom,
+    owner: Window,
     conn: RustConnection,
     icon: Window,
     gc: Gcontext,
     docked: bool,
     hidden: bool,
-    minimized: bool,
+    root: Window,
+    visible: bool,
+    next_check: Instant,
 }
 
-impl Tray {
-    pub fn new() -> Option<Self> {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            return None;
-        }
-        Self::connect().ok()
-    }
+impl Panel {
     fn connect() -> Result<Self> {
         let (conn, index) = x11rb::connect(None)?;
         let screen = &conn.setup().roots[index];
         let atom = |name: &str| -> Result<_> {
             Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
         };
+        let root = screen.root;
         let selection = atom(&format!("_NET_SYSTEM_TRAY_S{index}"))?;
         let owner = conn.get_selection_owner(selection)?.reply()?.owner;
         ensure!(owner != 0, "No tray");
@@ -51,6 +98,13 @@ impl Tray {
                 .background_pixel(0x006f68)
                 .event_mask(events),
         )?;
+        // GtkSocket uses these hints when allocating space for an embedded icon.
+        x11rb::properties::WmSizeHints {
+            min_size: Some((24, 24)),
+            max_size: Some((24, 24)),
+            ..Default::default()
+        }
+        .set_normal_hints(&conn, icon)?;
         let info = atom("_XEMBED_INFO")?;
         conn.change_property32(PropMode::REPLACE, icon, info, info, &[0, 1])?;
         conn.change_property8(
@@ -71,34 +125,56 @@ impl Tray {
         conn.send_event(false, owner, EventMask::NO_EVENT, event)?;
         conn.flush()?;
         Ok(Self {
+            selection,
+            owner,
             conn,
             icon,
             gc,
             docked: false,
             hidden: false,
-            minimized: false,
+            root,
+            visible: false,
+            next_check: Instant::now(),
         })
     }
-    pub fn docked(&self) -> bool {
-        self.docked
+    fn docked(&self) -> bool {
+        self.docked && self.visible
     }
-    pub fn restore(&mut self, ctx: &Context) {
+    // XFCE can keep an embedded tray icon mapped far outside the screen.
+    fn accessible(&self) -> Result<bool> {
+        let attrs = self.conn.get_window_attributes(self.icon)?;
+        let position = self
+            .conn
+            .translate_coordinates(self.icon, self.root, 0, 0)?;
+        let screen = self.conn.get_geometry(self.root)?;
+        let pos = position.reply()?;
+        let root = screen.reply()?;
+        Ok(attrs.reply()?.map_state == MapState::VIEWABLE
+            && pos.same_screen
+            && (0..i32::from(root.width)).contains(&i32::from(pos.dst_x))
+            && (0..i32::from(root.height)).contains(&i32::from(pos.dst_y)))
+    }
+    fn restore(&mut self, ctx: &Context) {
         if self.hidden {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            self.hidden = false;
+            self.show(ctx);
         }
     }
-    pub fn toggle(&mut self, ctx: &Context) {
-        if self.hidden {
-            self.restore(ctx);
-        } else if self.docked {
+    fn show(&mut self, ctx: &Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.hidden = false;
+    }
+    fn toggle(&mut self, ctx: &Context) {
+        if self.hidden || ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.show(ctx);
+        } else if self.docked() && self.accessible().unwrap_or(false) {
             self.hidden = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
     }
-    pub fn poll(&mut self, ctx: &Context) -> Result<()> {
+    fn poll(&mut self, ctx: &Context, window: Window, just_minimized: bool) -> Result<()> {
+        let mut clicked = false;
         while let Some(event) = self.conn.poll_for_event()? {
             match event {
                 Event::Expose(_) => {
@@ -120,21 +196,58 @@ impl Tray {
                         .poly_point(CoordMode::ORIGIN, self.icon, self.gc, &points)?;
                     self.conn.flush()?;
                 }
-                Event::MapNotify(_) => self.docked = true,
+                Event::MapNotify(_) => {
+                    self.docked = true;
+                    self.next_check = Instant::now();
+                }
                 Event::UnmapNotify(_) => {
                     self.docked = false;
                     self.restore(ctx);
                 }
-                Event::ButtonPress(e) if e.detail == 1 => self.toggle(ctx),
+                Event::ButtonPress(e) if e.detail == 1 => {
+                    clicked = true;
+                    self.toggle(ctx);
+                }
+                Event::ReparentNotify(e) if e.parent == self.root => anyhow::bail!("Tray removed"),
                 Event::DestroyNotify(_) | Event::Error(_) => anyhow::bail!("Tray gone"),
                 _ => {}
             }
         }
-        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        if minimized && !self.minimized && !self.hidden && self.docked {
-            self.toggle(ctx);
+        if Instant::now() >= self.next_check {
+            self.next_check = Instant::now() + Duration::from_secs(1);
+            ensure!(
+                self.conn
+                    .get_selection_owner(self.selection)?
+                    .reply()?
+                    .owner
+                    == self.owner,
+                "Tray changed"
+            );
+            self.visible = self.docked && self.accessible()?;
+            if !self.visible {
+                self.restore(ctx);
+            }
         }
-        self.minimized = minimized;
+        if just_minimized && !clicked && !self.hidden && self.docked() && self.accessible()? {
+            // The WM already unmapped the iconified window. A second unmap
+            // alone cannot withdraw its taskbar entry (ICCCM 4.1.4).
+            self.conn
+                .send_event(
+                    false,
+                    self.root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    UnmapNotifyEvent {
+                        response_type: UNMAP_NOTIFY_EVENT,
+                        sequence: 0,
+                        event: self.root,
+                        window,
+                        from_configure: false,
+                    },
+                )?
+                .check()?;
+            self.hidden = true;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         Ok(())
     }
 }

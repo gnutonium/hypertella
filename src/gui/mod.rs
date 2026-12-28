@@ -88,7 +88,7 @@ pub fn launch(file: Option<PathBuf>) -> Result<()> {
                 dialog: None,
                 picker: None,
                 #[cfg(target_os = "linux")]
-                tray: tray::Tray::new(),
+                tray: tray::Tray::new(cc),
             }))
         }),
     );
@@ -111,6 +111,7 @@ enum Tab {
 enum Dialog {
     Confirm(&'static str, String, Action),
     Details(String, String),
+    Sources(Table),
 }
 enum Pick {
     Profile,
@@ -218,6 +219,10 @@ impl Desktop {
                 }
             }
             Status(st) => self.state.status = Some(st),
+            Sources(rows) => {
+                let selected = rows.first().map(|row| row[0].clone());
+                self.dialog = Some(Dialog::Sources(Table { selected, rows }));
+            }
             Details(label, body) => self.dialog = Some(Dialog::Details(label, body)),
             Selected(id) => {
                 self.switch(Tab::Search);
@@ -350,7 +355,7 @@ impl Desktop {
                         let existing = path.exists();
                         let action = Action::Download(id, Some(path));
                         if existing {
-                            let warning = "Removing this job or retrying after failed verification can delete the existing file.";
+                            let warning = "Removing this job deletes the file. Retrying after failed verification clears its contents.";
                             self.dialog = Some(Dialog::Confirm(
                                 "Resume from this file?",
                                 warning.into(),
@@ -365,14 +370,49 @@ impl Desktop {
                 self.picker = None;
             }
         }
-        if let Some(dialog) = &self.dialog {
+        if let Some(dialog) = &mut self.dialog {
+            let mut choice = None;
             let mut accept = false;
             let modal = Modal::new(Id::new("dialog")).show(ctx, |ui| {
                 ui.set_width(480.);
                 match dialog {
+                    Dialog::Sources(table) => {
+                        ui.set_width(675.);
+                        ui.heading("Names and sources");
+                        ui.label("Offers from all open searches and listings. Select a name to save a separate copy.");
+                        let columns = [("ID", 58.), ("Filename", -1.), ("Source", -1.), ("Hops", 58.)];
+                        table.show(ui, "source-list", &columns, 225., "No sources");
+                        ui.horizontal(|ui| {
+                            if let Some(id) = table.number() {
+                                if primary(ui, "Download copy", true) {
+                                    choice = Some(Action::Copy(id));
+                                }
+                                if ui.button("Details").clicked() {
+                                    choice = Some(Action::Result(id));
+                                }
+                            }
+                            if let Some(row) = table.current() {
+                                if ui.button("Browse source").clicked() {
+                                    choice = Some(Action::Peer(worker::PeerOp::Browse, row[2].clone()));
+                                }
+                                if ui.button("Copy key").clicked() {
+                                    ctx.copy_text(row[2].clone());
+                                }
+                                if ui.button("Find more sources")
+                                    .on_hover_text("Search the network for this SHA-256")
+                                    .clicked()
+                                {
+                                    choice = Some(Action::Search(row[4].clone()));
+                                }
+                            }
+                            if ui.button("Close").clicked() {
+                                ui.close();
+                            }
+                        });
+                    }
                     Dialog::Confirm(title, msg, _) => {
                         ui.heading(*title);
-                        ui.label(msg);
+                        ui.label(msg.as_str());
                         ui.horizontal(|ui| {
                             if ui.button("Cancel").clicked() {
                                 ui.close();
@@ -381,11 +421,11 @@ impl Desktop {
                         });
                     }
                     Dialog::Details(title, body) => {
-                        ui.heading(title);
+                        ui.heading(title.as_str());
                         ScrollArea::vertical()
                             .max_height(ctx.content_rect().height() * 0.65)
                             .show(ui, |ui| {
-                                ui.monospace(body);
+                                ui.monospace(body.as_str());
                             });
                         ui.horizontal(|ui| {
                             if ui.button("Copy").clicked() {
@@ -399,6 +439,10 @@ impl Desktop {
                 }
             });
             if accept && let Some(Dialog::Confirm(_, _, action)) = self.dialog.take() {
+                self.send(action);
+            }
+            if let Some(action) = choice {
+                self.dialog = None;
                 self.send(action);
             }
             if modal.should_close() {
@@ -422,11 +466,8 @@ impl eframe::App for Desktop {
         }
         ctx.request_repaint_after(Duration::from_millis(if self.busy { 50 } else { 250 }));
         #[cfg(target_os = "linux")]
-        if let Some(t) = &mut self.tray
-            && t.poll(ctx).is_err()
-        {
-            t.restore(ctx);
-            self.tray = None;
+        if let Some(t) = &mut self.tray {
+            t.poll(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q)) {
             ctx.send_viewport_cmd(ViewportCommand::Close);

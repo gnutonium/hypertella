@@ -25,6 +25,10 @@ async fn simultaneous_connections() {
             let mut c = b.connect(a.key(), Duration::from_secs(5)).await.unwrap();
             let mut s = rx.recv().await.unwrap();
             assert_eq!(s.remote_public_key, b.key());
+            for (conn, limit) in [(&c, 1024 * 1024), (&s, 256 * 1024)] {
+                assert_eq!(conn.stream.get_ref().read_buffer_limit(), Some(limit));
+                assert_eq!(conn.stream.get_ref().write_buffer_limit(), Some(limit));
+            }
             c.stream.write(&[n; 10000]).await.unwrap();
             assert_eq!(s.stream.read().await.unwrap().unwrap(), vec![n; 10000]);
             streams.push((c, s));
@@ -314,4 +318,16 @@ async fn auto_discovery_qrp_updates_and_restart() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn an_unanswered_lookup_is_not_an_empty_network() {
+    let (net, _rx) = Transport::start(rand::random(), Some(vec![]), 4)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), net.discover(false))
+        .await
+        .unwrap();
+    net.stop().await;
+    assert!(result.is_err());
 }

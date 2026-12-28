@@ -77,6 +77,8 @@ pub enum Action {
     Clear(u64),
     Select(u64),
     Result(u64),
+    Sources(u64),
+    Copy(u64),
     Download(u64, Option<PathBuf>),
     Peer(PeerOp, String),
     Job(JobOp, String),
@@ -98,6 +100,7 @@ pub enum Update {
     Selected(Option<u64>),
     Queries(Vec<Row>),
     Results(Vec<Row>),
+    Sources(Vec<Row>),
     Jobs(Vec<Row>),
     Queued(String),
     Peers(Vec<Row>, Vec<Row>),
@@ -338,6 +341,22 @@ impl Worker {
                 };
                 self.send(Update::Notice(msg.into()));
             }
+            Sources(id) => self.send(Update::Sources(
+                c.sources(id)
+                    .wait()?
+                    .iter()
+                    .map(|h| {
+                        row![
+                            h.result_no,
+                            h.offer.file_name,
+                            h.public_key,
+                            h.query_hops,
+                            urn(h.offer.sha256)
+                        ]
+                    })
+                    .collect(),
+            )),
+            Copy(id) => self.send(Update::Queued(c.download_copy(id).wait()?)),
             Download(id, path) => self.send(Update::Queued(c.download(id, path).wait()?)),
             Job(op, id) => match op {
                 JobOp::Pause => c.pause(id).wait()?,
@@ -411,17 +430,19 @@ impl Worker {
                         .collect(),
                 ));
                 if let Some(q) = qs.iter().find(|q| Some(q.number) == self.query) {
-                    if self.last_results != Some((q.number, q.results)) {
-                        let hits = c.results(q.number).wait()?;
-                        self.last_results = Some((q.number, hits.len()));
+                    if self.last_results != Some((q.number, q.offers)) {
+                        let hits = c.grouped_results(q.number).wait()?;
+                        self.last_results = Some((q.number, q.offers));
                         self.send(Update::Results(
                             hits.iter()
-                                .map(|h| {
+                                .map(|group| {
+                                    let h = &group.offers[0];
                                     row![
                                         h.result_no,
                                         h.offer.file_name,
                                         size(h.offer.file_size),
-                                        h.query_hops,
+                                        group.sources,
+                                        group.offers.len(),
                                         h.public_key,
                                         urn(h.offer.sha256)
                                     ]

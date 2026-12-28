@@ -1,6 +1,7 @@
 use crate::{
-    catalog::{checked_file, digest},
+    catalog::digest,
     config::{Profile, key, read_json, save_json},
+    files::{FileId, checked_file, identity, identity_with_links, open_for_restart},
     transfer,
     transport::Transport,
     wire::Offer,
@@ -58,12 +59,17 @@ pub struct Job {
     pub sha256: crate::wire::Hash,
     pub dest_path: PathBuf,
     pub incomplete_path: PathBuf,
+    #[serde(default)]
+    partial_id: Option<FileId>,
     pub bytes_completed: u64,
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
     pub error: Option<String>,
     pub active_source_id: Option<String>,
+    /// Explicit copies and custom destinations never absorb a new default download.
+    #[serde(default)]
+    pub separate: bool,
     pub sources: Vec<Source>,
 }
 #[derive(Serialize, Deserialize)]
@@ -157,16 +163,19 @@ impl Job {
         self.status = s.into();
         self.updated_at = now();
     }
-    fn add(&mut self, h: Hit) {
+    fn matches(&self, hit: &Hit) -> bool {
+        self.sha256 == hit.offer.sha256 && self.file_size == hit.offer.file_size
+    }
+    fn add(&mut self, h: &Hit) -> bool {
         if self
             .sources
             .iter()
             .any(|s| s.hit.public_key == h.public_key)
         {
-            return;
+            return false;
         }
         self.sources.push(Source {
-            hit: h,
+            hit: h.clone(),
             id: format!("s{}", self.sources.len() + 1),
             attempts: 0,
             failures_without_progress: 0,
@@ -177,16 +186,51 @@ impl Job {
         if self.status == "failed" {
             self.status("queued")
         }
+        true
+    }
+    fn check_partial(&self, file: &File) -> Result<()> {
+        ensure!(
+            self.partial_id == Some(identity(file)?),
+            "cannot confirm partial file identity, remove the job and review the file before retrying"
+        );
+        Ok(())
+    }
+    fn open_partial(&mut self, restart: bool) -> Result<File> {
+        let path = &self.incomplete_path;
+        if !path.try_exists()? {
+            let file = File::options()
+                .create_new(true)
+                .read(true)
+                .append(true)
+                .open(path)?;
+            self.partial_id = Some(identity(&file)?);
+            return Ok(file);
+        }
+        if restart {
+            let file = open_for_restart(path)?;
+            self.check_partial(&file)?;
+            file.set_len(0)?;
+        }
+        let file = checked_file(path, true)?;
+        self.check_partial(&file)?;
+        Ok(file)
     }
     fn discard(&self) -> Result<()> {
-        if self.status != "complete" && self.incomplete_path.try_exists()? {
-            checked_file(&self.incomplete_path, false)?;
-            fs::remove_file(&self.incomplete_path)?;
+        // Never delete a replacement or a file from a queue without identity records.
+        if self.status != "complete"
+            && let Some(id) = self.partial_id
+            && self.incomplete_path.try_exists()?
+        {
+            let file = checked_file(&self.incomplete_path, false)?;
+            if identity(&file)? == id {
+                fs::remove_file(&self.incomplete_path)?;
+            }
         }
         Ok(())
     }
     fn finish(&mut self) -> Result<()> {
         let mut src = checked_file(&self.incomplete_path, false)?;
+        self.check_partial(&src)?;
         ensure!(src.metadata()?.len() == self.file_size, "wrong final size");
         if self.incomplete_path != self.dest_path {
             let parent = self.dest_path.parent().context("missing directory")?;
@@ -199,6 +243,14 @@ impl Job {
                 let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
                 std::io::copy(&mut src, &mut tmp)?;
                 tmp.persist_noclobber(&self.dest_path)?;
+                self.check_partial(&checked_file(&self.incomplete_path, false)?)?;
+            } else {
+                // The newly published destination is now the second link.
+                let current = File::open(&self.incomplete_path)?;
+                ensure!(
+                    self.partial_id == Some(identity_with_links(&current, 2)?),
+                    "partial file changed"
+                );
             }
             drop(src);
             fs::remove_file(&self.incomplete_path)?;
@@ -218,6 +270,7 @@ pub struct Queue {
     pub store: Store,
     path: PathBuf,
     active: HashMap<String, Running>,
+    sources_changed: bool,
 }
 impl Drop for Queue {
     fn drop(&mut self) {
@@ -242,23 +295,74 @@ impl Queue {
             store,
             path,
             active: HashMap::new(),
+            sources_changed: false,
         })
     }
     pub fn save(&self) -> Result<()> {
         save_json(&self.path, &self.store)
     }
     pub fn enqueue(&mut self, p: &Profile, hit: Hit, dest: Option<&Path>) -> Result<String> {
+        self.enqueue_with_sources(p, hit, dest, false, std::iter::empty())
+    }
+
+    // Only peers with the same hash AND advertised length can resume a job.
+    // Keep automatic additions bounded across repeated searches.
+    fn collect<'a>(job: &mut Job, p: &Profile, hits: impl Iterator<Item = &'a Hit>) -> bool {
+        let mut changed = false;
+        for h in hits {
+            if job.sources.len() >= 64 {
+                break;
+            }
+            if job.matches(h) && !p.cfg().blocked_keys.contains(&h.public_key) {
+                changed |= job.add(h);
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn observe(&mut self, p: &Profile, hits: &[Hit]) {
+        for job in &mut self.store.jobs {
+            if matches!(
+                job.status.as_str(),
+                "queued" | "active" | "paused" | "failed"
+            ) {
+                self.sources_changed |= Self::collect(job, p, hits.iter());
+            }
+        }
+    }
+
+    pub(crate) fn enqueue_with_sources<'a>(
+        &mut self,
+        p: &Profile,
+        hit: Hit,
+        dest: Option<&Path>,
+        copy: bool,
+        known: impl Iterator<Item = &'a Hit> + Clone,
+    ) -> Result<String> {
         let f = &hit.offer;
-        ensure!(
-            !p.cfg().blocked_keys.contains(&hit.public_key),
-            "blocked source"
-        );
-        if dest.is_none()
-            && let Some(j) = self.store.jobs.iter_mut().find(|j| {
-                j.status != "complete" && j.file_size == f.file_size && j.sha256 == f.sha256
-            })
+        let separate = copy || dest.is_some();
+        // Preserve the chosen filename even if its peer has since been blocked.
+        let source = if p.cfg().blocked_keys.contains(&hit.public_key) {
+            known
+                .clone()
+                .find(|h| {
+                    h.offer.sha256 == f.sha256
+                        && h.offer.file_size == f.file_size
+                        && !p.cfg().blocked_keys.contains(&h.public_key)
+                })
+                .context("no unblocked source for this file")?
+        } else {
+            &hit
+        };
+        if !separate
+            && let Some(j) = self
+                .store
+                .jobs
+                .iter_mut()
+                .find(|j| !j.separate && j.status != "complete" && j.matches(&hit))
         {
-            j.add(hit);
+            j.add(source);
+            Self::collect(j, p, known);
             let id = j.id.clone();
             self.save()?;
             return Ok(id);
@@ -302,15 +406,16 @@ impl Queue {
                 && path != p.data.join("hypertella-downloads.json"),
             "destination in use"
         );
-        let (partial, bytes) = if path.symlink_metadata().is_ok() {
-            let len = checked_file(&path, false)?.metadata()?.len();
+        let (partial, file) = if path.symlink_metadata().is_ok() {
+            let file = checked_file(&path, false)?;
+            let len = file.metadata()?.len();
             ensure!(len < f.file_size, "existing file is not a partial");
-            (path.clone(), len)
+            (path.clone(), file)
         } else {
             let tmp = p.partial.join(format!("sha256-{id}-{name}.part"));
             ensure!(!taken(&tmp), "partial already in use");
-            File::create_new(&tmp)?;
-            (tmp, 0)
+            let file = File::create_new(&tmp)?;
+            (tmp, file)
         };
         let mut j = Job {
             id: id.clone(),
@@ -320,15 +425,18 @@ impl Queue {
             sha256: f.sha256,
             dest_path: path,
             incomplete_path: partial,
-            bytes_completed: bytes,
+            partial_id: Some(identity(&file)?),
+            bytes_completed: file.metadata()?.len(),
             created_at: now(),
             updated_at: now(),
             completed_at: None,
             error: None,
             active_source_id: None,
+            separate,
             sources: vec![],
         };
-        j.add(hit);
+        j.add(source);
+        Self::collect(&mut j, p, known);
         self.store.next_id += 1;
         self.store.jobs.push(j);
         self.save()?;
@@ -364,10 +472,8 @@ impl Queue {
                 j.bytes_completed = j.size();
             }
             "resume" => {
-                if j.status == "verification_failed" {
-                    j.discard()?;
-                    j.bytes_completed = 0
-                }
+                let file = j.open_partial(j.status == "verification_failed")?;
+                j.bytes_completed = file.metadata()?.len();
                 for s in &mut j.sources {
                     s.failures_without_progress = 0;
                     s.cooldown_until = None
@@ -400,7 +506,7 @@ impl Queue {
     }
     pub async fn tick(&mut self, p: &Profile, net: &Transport) -> Result<Vec<crate::Event>> {
         let cfg = p.cfg();
-        let mut dirty = false;
+        let mut dirty = std::mem::take(&mut self.sources_changed);
         let mut changes = vec![];
         let mut running = HashMap::<String, usize>::new();
         for j in &mut self.store.jobs {
@@ -470,9 +576,9 @@ impl Queue {
                 changes.push(crate::Event::download(j));
                 continue;
             }
-            let Some((i, s)) = j
+            let Some((i, _)) = j
                 .sources
-                .iter_mut()
+                .iter()
                 .enumerate()
                 .filter(|(_, s)| {
                     viable(s)
@@ -484,27 +590,31 @@ impl Queue {
             else {
                 continue;
             };
+            let file = match j.open_partial(false) {
+                Ok(file) => file,
+                Err(e) => {
+                    j.status("failed");
+                    j.error = Some(e.to_string());
+                    changes.push(crate::Event::download(j));
+                    dirty = true;
+                    continue;
+                }
+            };
+            let s = &mut j.sources[i];
             let peer = key(&s.hit.public_key)?;
             *running.entry(s.hit.public_key.clone()).or_default() += 1;
             s.attempts += 1;
             s.last_attempt_at = Some(now());
             let offer = s.hit.offer.clone();
-            let path = j.incomplete_path.clone();
             j.active_source_id = Some(s.id.clone());
             j.status("active");
             let net = net.clone();
             let cfg = cfg.clone();
             let start = j.size();
             let task = tokio::spawn(async move {
-                if !path.try_exists()? {
-                    File::create_new(&path)?;
-                }
-                let file = checked_file(&path, true)?;
-                transfer::download(&net, &cfg, peer, &offer, file).await?;
+                transfer::download(&net, &cfg, peer, &offer, file.try_clone()?).await?;
                 if cfg.verify_downloads {
-                    let hash =
-                        tokio::task::spawn_blocking(move || digest(checked_file(&path, false)?))
-                            .await??;
+                    let hash = tokio::task::spawn_blocking(move || digest(file)).await??;
                     return Ok(hash == offer.sha256);
                 }
                 Ok(true)
@@ -529,6 +639,51 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn matching_peers_join_default_and_separate_jobs_without_unpausing() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut profile = Profile::load(&tmp.path().join("settings.json"))?;
+        let path = tmp.path().join("queue.json");
+        let mut queue = Queue::open(path.clone())?;
+        let offer = |peer, name: &str, size| Hit {
+            offer: Offer {
+                file_name: name.into(),
+                sha256: [4; 32],
+                file_size: size,
+            },
+            public_key: hex::encode([peer; 32]),
+            via_peer_key: String::new(),
+            query_hops: 1,
+            query_id_hex: String::new(),
+            result_no: 1,
+        };
+        let a = offer(1_u8, "a.mp3", 10);
+        let b = offer(2, "b.mp3", 10);
+        let blocked = offer(3, "blocked.mp3", 10);
+        profile
+            .doc
+            .config
+            .blocked_keys
+            .push(blocked.public_key.clone());
+        let hits = [a.clone(), b.clone(), blocked, offer(4, "bad.mp3", 11)];
+        let copy = queue.enqueue_with_sources(&profile, b.clone(), None, true, hits.iter())?;
+        let normal = queue.enqueue_with_sources(&profile, a, None, false, hits.iter())?;
+        assert_ne!(copy, normal);
+        assert_eq!(normal, queue.enqueue(&profile, b.clone(), None)?);
+        assert_eq!(queue.store.jobs[0].sources[0].hit.public_key, b.public_key);
+        queue.action(&normal, "pause").await?;
+        queue.observe(&profile, &[offer(5, "c.mp3", 10), offer(5, "d.mp3", 10)]);
+        queue.save()?;
+        let reopened = Queue::open(path)?;
+        assert_eq!(reopened.store.jobs.len(), 2);
+        assert!(reopened.store.jobs[0].separate);
+        assert_eq!(reopened.store.jobs[1].status, "paused");
+        for job in &reopened.store.jobs {
+            assert_eq!(job.sources.len(), 3);
+        }
+        Ok(())
+    }
+
     #[test]
     fn safe_paths() {
         for name in ["../dir/x", "C:\\x", "CON", "aux.txt", "Lpt2.txt", ".."] {

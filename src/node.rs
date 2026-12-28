@@ -7,10 +7,10 @@ use crate::{
     routing::{Capacity, Peer, Router},
     session::{Event as SessionEvent, Session},
     transfer,
-    transport::{Connection, Key, Transport},
+    transport::{Candidates, Connection, Key, Relays, Transport},
 };
 use anyhow::{Context, Result, ensure};
-use rand::seq::{IteratorRandom, SliceRandom};
+use rand::seq::SliceRandom;
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -38,7 +38,7 @@ pub struct Node {
     incoming: mpsc::Receiver<Connection>,
     tx: mpsc::Sender<(u64, SessionEvent)>,
     events: mpsc::Receiver<(u64, SessionEvent)>,
-    discovery: Option<JoinHandle<Result<Vec<Key>>>>,
+    discovery: Option<JoinHandle<Result<Option<Candidates>>>>,
     refresh: Instant,
     scan: Option<Scan>,
     rescan: Instant,
@@ -111,7 +111,7 @@ impl Node {
             if retire {
                 net.retire().await
             }
-            net.refresh(ultra, lookup).await
+            net.discover_peers(ultra, lookup).await
         }));
         if lookup && !self.discovered {
             let state = &self.profile.doc.state;
@@ -119,7 +119,7 @@ impl Node {
             recent.shuffle(&mut rand::rng());
             for s in state.peers.clone().into_iter().chain(recent) {
                 if let Ok(k) = key(&s) {
-                    self.dial(k)
+                    self.dial(k, vec![])
                 }
             }
         }
@@ -151,7 +151,7 @@ impl Node {
     pub(crate) fn allowed(&self, k: Key) -> bool {
         k != self.net.key() && !self.router.blocked.contains(&k)
     }
-    fn dial(&mut self, k: Key) {
+    fn dial(&mut self, k: Key, relays: Relays) {
         if self.links.values().any(|l| l.key == k && l.outbound)
             || self.router.peers.values().any(|p| p.key == k)
         {
@@ -168,29 +168,17 @@ impl Node {
         {
             return;
         }
-        self.attach(k, None)
+        self.attach(k, None, relays)
     }
-    fn attach(&mut self, k: Key, incoming: Option<Connection>) {
+    fn attach(&mut self, k: Key, incoming: Option<Connection>, relays: Relays) {
         let cfg = self.profile.cfg();
         if !self.allowed(k) || self.links.len() >= cfg.max_connections + 32 {
             return;
         }
         let id = self.next;
         self.next += 1;
-        // Advertise at most one connected ultrapeer. Only a successful
-        // independent handshake puts a referral in the reconnect cache.
-        let hint = if self.router.ultra {
-            self.router
-                .peers
-                .values()
-                .filter(|p| p.ultra && p.key != k && p.capacity.leaves > 0)
-                .choose(&mut rand::rng())
-                .map(|p| p.key)
-        } else {
-            None
-        };
         let session = Session {
-            hint,
+            relays,
             id,
             local: self.net.key(),
             ultra: self.router.ultra,
@@ -293,7 +281,6 @@ impl Node {
                 table,
                 published,
                 capacity,
-                hint,
             } => {
                 ensure!(link.ultra == self.router.ultra, "role changed");
                 let mut p = Peer::new(id, k, ultra, link.outbound, table, out);
@@ -308,9 +295,6 @@ impl Node {
                     recent.retain(|x| x != &encoded);
                     recent.insert(0, encoded);
                     recent.truncate(32);
-                    if let Some(candidate) = hint {
-                        self.dial(candidate)
-                    }
                 }
                 Ok(Some(Event::PeerConnected { id, key: k }))
             }
@@ -341,13 +325,25 @@ impl Node {
                 }
                 Ok(None)
             }
-            SessionEvent::Packet(bytes) => self.router.receive(id, &bytes),
+            SessionEvent::Packet(bytes) => {
+                let event = self.router.receive(id, &bytes)?;
+                if let Some(Event::Results { search, added, .. }) = &event {
+                    self.observe_hits(*search, *added);
+                }
+                Ok(event)
+            }
+        }
+    }
+    fn observe_hits(&mut self, search: u64, added: usize) {
+        if let Some(s) = self.router.searches.iter().find(|s| s.number == search) {
+            self.queue
+                .observe(&self.profile, &s.hits[s.hits.len() - added..]);
         }
     }
     fn sessions(&mut self) -> Vec<Event> {
         let mut messages = vec![];
         while let Ok(c) = self.incoming.try_recv() {
-            self.attach(c.remote_public_key, Some(c))
+            self.attach(c.remote_public_key, Some(c), vec![])
         }
         for _ in 0..256 {
             let Ok((id, event)) = self.events.try_recv() else {
@@ -390,30 +386,31 @@ impl Node {
                     rand::random_range(45..=75)
                 });
             match result {
-                Ok(mut keys) => {
-                    let empty = keys.iter().all(|k| !self.allowed(*k));
+                Ok(Some(mut candidates)) => {
+                    let empty = candidates.keys().all(|k| !self.allowed(*k));
                     self.discovered = true;
                     if !healthy {
-                        keys.extend(
-                            self.profile
-                                .doc
-                                .state
-                                .peers
-                                .iter()
-                                .filter_map(|s| key(s).ok()),
-                        );
-                        keys.sort_unstable();
-                        keys.dedup();
-                        keys.shuffle(&mut rand::rng());
-                        for k in keys {
-                            self.dial(k)
+                        for s in &self.profile.doc.state.peers {
+                            if let Ok(k) = key(s) {
+                                candidates.entry(k).or_default();
+                            }
+                        }
+                        let mut peers: Vec<_> = candidates.into_iter().collect();
+                        peers.shuffle(&mut rand::rng());
+                        for (k, relays) in peers {
+                            self.dial(k, relays)
                         }
                     }
                     bootstrap = empty
                         && self.router.peers.is_empty()
                         && !self.links.values().any(|l| l.outbound);
                 }
-                Err(e) => messages.push(Event::DiscoveryError(e.to_string())),
+                Ok(None) => {}
+                Err(e) => {
+                    self.discovered = false;
+                    self.election = Election::default();
+                    messages.push(Event::DiscoveryError(e.to_string()));
+                }
             }
         }
         if self.profile.cfg().mode == Mode::Auto
@@ -491,7 +488,7 @@ impl Node {
             self.profile.doc.state.peers.push(s);
             self.profile.save()?
         }
-        self.dial(k);
+        self.dial(k, vec![]);
         Ok(())
     }
     pub async fn block(&mut self, k: Key, block: bool) -> Result<()> {
@@ -538,7 +535,10 @@ impl Node {
         let (id, n) = self.router.create(format!("browse {s}"));
         match result {
             Ok(offers) => {
-                self.router.ingest(id, k, s, 1, offers);
+                if let Some(Event::Results { added, .. }) = self.router.ingest(id, k, s, 1, offers)
+                {
+                    self.observe_hits(n, added);
+                }
                 self.router.searches.last_mut().unwrap().status = "complete";
                 Ok(n)
             }

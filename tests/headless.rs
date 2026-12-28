@@ -132,3 +132,225 @@ async fn two_clients_search_browse_and_download() -> Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+async fn later_source_resumes_a_partial_and_aliases_allow_independent_copies() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        use peeroxide_dht::hyperdht::{HyperDhtConfig, spawn};
+        let runtime = libudx::UdxRuntime::new()?;
+        let mut cfg = HyperDhtConfig::default();
+        cfg.dht.host = "127.0.0.1".into();
+        cfg.dht.firewalled = false;
+        let (_, root, _) = spawn(&runtime, cfg).await?;
+        let local = format!("127.0.0.1:{}", root.local_port().await?);
+        let tmp = tempfile::tempdir()?;
+        let profile = |name: &str, mode| {
+            Profile::configure(
+                &tmp.path().join(name).join("settings.json"),
+                Config {
+                    mode,
+                    bootstrap: Some(vec![local.clone()]),
+                    download_retry_limit: 1,
+                    ..Config::default()
+                },
+            )
+        };
+        let original = profile("original", Mode::Ultra)?;
+        let other = profile("other", Mode::Ultra)?;
+        let bytes = vec![42; 200_000];
+        let stale = original.shared.join("field notes.mp3");
+        fs::write(&stale, &bytes)?;
+        for i in 1..=5 {
+            fs::write(other.shared.join(format!("track-{i}.mp3")), &bytes)?;
+        }
+        let mut first = Client::start(original)?;
+        let mut second = Client::start(other)?;
+        while !matches!(first.event().await?, Event::ScanComplete { files: 1 }) {}
+        while !matches!(second.event().await?, Event::ScanComplete { files: 5 }) {}
+        let mut player = Client::start(profile("player", Mode::Leaf)?)?;
+        for key in [first.public_key(), second.public_key()] {
+            player.connect(key).await?;
+        }
+        while player.peers().await?.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let listing = player.browse(first.public_key()).await?;
+        let hit = player.results(listing).await?.remove(0);
+        fs::remove_file(stale)?;
+        let dest = tmp.path().join("partial.mp3");
+        fs::write(&dest, &bytes[..12_000])?;
+        let id = player.download(hit.result_no, Some(dest.clone())).await?;
+        player.clear_search(listing).await?;
+        while !matches!(player.event().await?, Event::Download { status, .. } if status == "failed") {}
+        let failed = player.job(&id).await?;
+        assert_eq!(failed.bytes_completed, 12_000);
+        assert!(failed.sources[0].last_error.is_some());
+        let q = player.browse(second.public_key()).await?;
+        let groups = player.grouped_results(q).await?;
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert_eq!((g.sources, g.offers.len()), (1, 5));
+        assert_eq!(player.sources(g.offers[0].result_no).await?.len(), 5);
+        while !matches!(player.event().await?, Event::Download { status, .. } if status == "complete") {}
+        let complete = player.job(&id).await?;
+        assert_eq!(complete.sources.len(), 2);
+        assert_eq!(complete.sources[1].attempts, 1);
+        assert_eq!(fs::read(&dest)?, bytes);
+        let mut copies = vec![];
+        for h in &g.offers {
+            let copy = player.download_copy(h.result_no).await?;
+            copies.push((copy, &h.offer.file_name));
+        }
+        for (id, name) in copies {
+            loop {
+                let j = player.job(&id).await?;
+                if j.status == "complete" {
+                    assert!(j.dest_path.ends_with(name));
+                    assert_eq!(fs::read(j.dest_path)?, bytes);
+                    break;
+                }
+                assert_ne!(j.status, "failed");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        player.shutdown()?;
+        first.shutdown()?;
+        second.shutdown()?;
+        root.destroy().await?;
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn grouped_download_can_still_use_the_unblocked_source() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let runtime = libudx::UdxRuntime::new()?;
+        let mut cfg = peeroxide_dht::hyperdht::HyperDhtConfig::default();
+        cfg.dht.host = "127.0.0.1".into();
+        cfg.dht.firewalled = false;
+        let (_, root, _) = peeroxide_dht::hyperdht::spawn(&runtime, cfg).await?;
+        let local = format!("127.0.0.1:{}", root.local_port().await?);
+        let tmp = tempfile::tempdir()?;
+        let node = |name: &str, mode: Mode| -> Result<Client> {
+            let p = Profile::configure(
+                &tmp.path().join(name).join("profile.json"),
+                Config {
+                    mode,
+                    bootstrap: Some(vec![local.clone()]),
+                    ..Default::default()
+                },
+            )?;
+            if mode == Mode::Ultra {
+                fs::write(p.shared.join("same.txt"), b"same")?;
+            }
+            Client::start(p)
+        };
+        let mut a = node("a", Mode::Ultra)?;
+        let mut b = node("b", Mode::Ultra)?;
+        for server in [&mut a, &mut b] {
+            while !matches!(server.event().await?, Event::ScanComplete { files: 1 }) {}
+        }
+        let c = node("c", Mode::Leaf)?;
+        c.connect(a.public_key()).await?;
+        c.connect(b.public_key()).await?;
+        while c.peers().await?.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let q = c.search("same").await?;
+        while c.results(q).await?.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let group = c.grouped_results(q).await?.remove(0);
+        assert_eq!(group.sources, 2);
+        let blocked = c.resolve(&group.offers[0].public_key).await?;
+        c.block(blocked).await?;
+        let current = c.grouped_results(q).await?.remove(0);
+        let id = c.download(current.offers[0].result_no, None).await?;
+        let job = wait_for_completion(&c, &id).await?;
+        assert_eq!(job.sources.len(), 1);
+        assert_ne!(job.sources[0].hit.public_key, group.offers[0].public_key);
+        assert_eq!(fs::read(job.dest_path)?, b"same");
+        c.shutdown()?;
+        a.shutdown()?;
+        b.shutdown()?;
+        root.destroy().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn one_removed_alias_does_not_break_remaining_copy() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let runtime = libudx::UdxRuntime::new()?;
+        let mut cfg = peeroxide_dht::hyperdht::HyperDhtConfig::default();
+        cfg.dht.host = "127.0.0.1".into();
+        cfg.dht.firewalled = false;
+        let (_, root, _) = peeroxide_dht::hyperdht::spawn(&runtime, cfg).await?;
+        let local = format!("127.0.0.1:{}", root.local_port().await?);
+        let tmp = tempfile::tempdir()?;
+        let profile = |name: &str, mode| {
+            Profile::configure(
+                &tmp.path().join(name).join("profile.json"),
+                Config {
+                    bootstrap: Some(vec![local.clone()]),
+                    mode,
+                    download_retry_limit: 1,
+                    rescan_shares_sec: 3600,
+                    ..Default::default()
+                },
+            )
+        };
+        let p = profile("source", Mode::Ultra)?;
+        let folder = p.shared.clone();
+        for file in ["a.txt", "b.txt"] {
+            fs::write(folder.join(file), b"same")?;
+        }
+        let mut source = Client::start(p)?;
+        while !matches!(source.event().await?, Event::ScanComplete { files: 2 }) {}
+        let c = Client::start(profile("leaf", Mode::Leaf)?)?;
+        c.connect(source.public_key()).await?;
+        while c.peers().await?.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let q = c.browse(source.public_key()).await?;
+        let offers = c.results(q).await?;
+        let a = offers
+            .iter()
+            .find(|h| h.offer.file_name == "a.txt")
+            .unwrap();
+        let exact = c.search(hypertella::wire::urn(a.offer.sha256)).await?;
+        while c.results(exact).await?.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let group = c.grouped_results(exact).await?.remove(0);
+        assert_eq!((group.sources, group.offers.len()), (1, 2));
+        let catalog = source.shares().await?;
+        let representative = &catalog.lookup(&a.offer.sha256).unwrap().offer.file_name;
+        fs::remove_file(folder.join(representative))?;
+        let remaining = offers
+            .iter()
+            .find(|h| &h.offer.file_name != representative)
+            .unwrap();
+        assert_eq!(fs::read(folder.join(&remaining.offer.file_name))?, b"same");
+        let id = c.download(remaining.result_no, None).await?;
+        let job = wait_for_completion(&c, &id).await?;
+        assert_eq!(fs::read(job.dest_path)?, b"same");
+        c.shutdown()?;
+        source.shutdown()?;
+        root.destroy().await?;
+        Ok(())
+    })
+    .await?
+}
+
+async fn wait_for_completion(client: &Client, id: &str) -> Result<hypertella::Job> {
+    loop {
+        let job = client.job(id).await?;
+        match job.status.as_str() {
+            "complete" => return Ok(job),
+            "failed" | "verification_failed" => anyhow::bail!("download failed: {:?}", job.error),
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+}

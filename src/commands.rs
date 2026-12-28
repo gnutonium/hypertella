@@ -8,7 +8,8 @@ use std::{path::PathBuf, time::Duration};
 
 const HELP: &str =
     "Search    search <text or urn:sha256:<hex>>   queries   results [q1]   browse <p1 or key>
-Files     info <1 or d1>   magnet <1>   download <1> [path]   downloads [status]
+Files     info <1 or d1>   magnet <1>   sources <1>   download <1> [path]
+Copies    download-copy <1>   downloads [status]
 Queue     pause <d1>   resume <d1>   remove <d1>   clear complete
 Network   status   peers   connect <key>   block <key>   blocked   unblock <key>
 Library   shares   rescan
@@ -228,7 +229,7 @@ impl Shell {
                     }
                     "browse" => {
                         let id = n.browse(k).await?;
-                        println!("q{id}  {} results", n.results(id).await?.len())
+                        println!("q{id}  {} results", n.grouped_results(id).await?.len())
                     }
                     _ => {
                         if cmd == "block" {
@@ -277,7 +278,9 @@ impl Shell {
                 )
             }
             "clear" | "remove" | "pause" | "resume" | "results" | "info" | "magnet"
-            | "download" | "downloads" => select(n, cmd, args).await?,
+            | "download" | "download-copy" | "sources" | "downloads" => {
+                select(n, cmd, args).await?
+            }
             _ => bail!("unknown command, type help"),
         }
         Ok(false)
@@ -321,14 +324,24 @@ async fn select(n: &Client, cmd: &str, args: &[String]) -> Result<()> {
             if cmd == "clear" {
                 n.clear_search(id).await?
             } else if let Some(q) = queries.iter().find(|q| q.number == id) {
-                let hits = n.results(id).await?;
+                let hits = n.grouped_results(id).await?;
                 println!("q{id}  {}  {} results", q.text, hits.len());
-                for h in &hits {
-                    result(h)
+                for group in hits {
+                    let h = &group.offers[0];
+                    println!(
+                        "  {}  {} bytes  {}  (sources {}, offers {})",
+                        h.result_no,
+                        h.offer.file_size,
+                        h.offer.file_name,
+                        group.sources,
+                        group.offers.len()
+                    );
                 }
             }
         }
-    } else if matches!(cmd, "download" | "magnet") || cmd == "info" && !s.starts_with('d') {
+    } else if matches!(cmd, "download" | "magnet" | "download-copy" | "sources")
+        || cmd == "info" && !s.starts_with('d')
+    {
         let items: Vec<_> = n
             .result_numbers()
             .await?
@@ -343,6 +356,18 @@ async fn select(n: &Client, cmd: &str, args: &[String]) -> Result<()> {
         for id in ids {
             let h = &n.result(id).await?;
             match cmd {
+                "sources" => {
+                    for offer in n.sources(id).await? {
+                        println!(
+                            "  {}  {}  {}",
+                            offer.result_no, offer.offer.file_name, offer.public_key
+                        );
+                    }
+                }
+                "download-copy" => {
+                    let job = n.download_copy(id).await?;
+                    println!("{job}  {}", h.offer.file_name)
+                }
                 "magnet" => println!("{}", magnet(h)),
                 "info" => {
                     result(h);

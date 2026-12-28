@@ -105,8 +105,26 @@ pub struct Search {
     pub text: String,
     pub status: &'static str,
     pub hits: Vec<Hit>,
+    files: HashSet<(wire::Hash, u64)>,
+    exact: Option<wire::Hash>,
     ids: Vec<Id>,
     next: Option<Next>,
+}
+impl Search {
+    fn reached_target(&self) -> bool {
+        if self.exact.is_none() {
+            return self.file_count() >= TARGET;
+        }
+        // An exact search can return only one file, possibly under many names.
+        let mut peers = HashSet::new();
+        self.hits.iter().any(|h| {
+            peers.insert(&h.public_key);
+            peers.len() >= TARGET
+        })
+    }
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Stats {
@@ -200,11 +218,12 @@ impl Router {
             if s.status != "active" {
                 continue;
             }
-            if s.hits.len() >= TARGET {
-                s.next = None
-            }
+
             if s.next.as_ref().is_some_and(|n| n.at <= now) {
                 let n = s.next.take().unwrap();
+                if s.reached_target() {
+                    continue;
+                }
                 match Query::new(&s.text) {
                     Ok(q) => self.launch(i, &q, n.round, n.max_ttl),
                     Err(_) => s.status = "failed",
@@ -235,6 +254,8 @@ impl Router {
             text,
             status: "active",
             hits: vec![],
+            files: HashSet::new(),
+            exact: None,
             ids: vec![id],
             next: None,
         });
@@ -250,6 +271,7 @@ impl Router {
     }
     fn launch(&mut self, index: usize, q: &Query, round: usize, max_ttl: u8) {
         let s = &mut self.searches[index];
+        s.exact = q.hash;
         let (ttl, budget) = ROUNDS[round];
         let id = if round == 0 {
             s.id
@@ -342,10 +364,12 @@ impl Router {
             }
             let q = Query::parse(p.data)?;
             let hits: Vec<_> = if let Some(hash) = q.hash {
+                let mut names = HashSet::new();
                 self.catalog
-                    .lookup(&hash)
+                    .copies(&hash)
+                    .filter(|s| names.insert(&s.offer.file_name))
+                    .take(MAX_HITS)
                     .map(|s| &s.offer)
-                    .into_iter()
                     .collect()
             } else if self.catalog.table.matches(&q.bits) {
                 self.catalog
@@ -427,12 +451,16 @@ impl Router {
             if s.hits.len() >= 1000 {
                 break;
             }
+            if s.exact.is_some_and(|hash| hash != offer.sha256) {
+                continue;
+            }
             if s.hits
                 .iter()
                 .any(|h| h.public_key == public_key && h.offer == offer)
             {
                 continue;
             }
+            s.files.insert((offer.sha256, offer.file_size));
             s.hits.push(Hit {
                 offer,
                 public_key: public_key.clone(),
@@ -527,6 +555,56 @@ mod tests {
         assert_eq!(used, 64);
         assert_eq!(mesh, policy::MESH_FANOUT);
     }
+    #[test]
+    fn exact_search_counts_peers_and_keeps_distinct_names_and_sizes() {
+        let mut r = router(false);
+        let mut rx = add(&mut r, 1, true, "song");
+        r.search(&wire::urn([7; 32]), 3).unwrap();
+        let id = wire::packet(&rx.try_recv().unwrap()).unwrap().id;
+        let offer = |name: &str, size, hash| Offer {
+            file_name: name.to_owned(),
+            file_size: size,
+            sha256: [hash; 32],
+        };
+        r.ingest(
+            id,
+            [1; 32],
+            String::new(),
+            1,
+            vec![
+                offer("song", 9, 7),
+                offer("alias", 9, 7),
+                offer("wrong", 9, 8),
+                offer("other size", 10, 7),
+            ],
+        );
+        for peer in 2..TARGET {
+            r.ingest(
+                id,
+                [peer as u8; 32],
+                String::new(),
+                1,
+                vec![offer("song", 9, 7)],
+            );
+        }
+        assert!(!r.searches[0].reached_target());
+        r.ingest(
+            id,
+            [TARGET as u8; 32],
+            String::new(),
+            1,
+            vec![offer("song", 9, 7)],
+        );
+        let search = &r.searches[0];
+        assert!(search.reached_target());
+        let groups = crate::results::group(&search.hits);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].sources, TARGET);
+        assert_eq!(groups[0].offers.len(), TARGET + 1);
+        assert_eq!(groups[0].offers[0].offer.file_name, "song");
+        assert_eq!(groups[1].offers[0].offer.file_size, 10);
+    }
+
     #[test]
     fn expansion_stops_on_enough_unique_results_or_clear() {
         let mut r = router(false);

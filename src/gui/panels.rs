@@ -57,8 +57,13 @@ impl Desktop {
                 dlg.save_file();
                 self.picker = Some((Pick::Save(n), dlg));
             }
+            if button(ui, "Sources…", enabled)
+                && let Some(n) = id
+            {
+                self.send(Action::Sources(n));
+            }
             if button(ui, "Browse source", enabled) {
-                let key = self.state.results.current().unwrap()[4].clone();
+                let key = self.state.results.current().unwrap()[5].clone();
                 self.send(Action::Peer(PeerOp::Browse, key));
             }
             if button(ui, "Details", enabled)
@@ -66,7 +71,7 @@ impl Desktop {
             {
                 self.send(Action::Result(n));
             }
-            for (label, i) in [("Copy URN", 5), ("Copy key", 4)] {
+            for (label, i) in [("Copy URN", 6), ("Copy key", 5)] {
                 if button(ui, label, enabled) {
                     ui.ctx()
                         .copy_text(self.state.results.current().unwrap()[i].clone());
@@ -80,8 +85,9 @@ impl Desktop {
                 ("ID", 55.),
                 ("Filename", -2.),
                 ("Size", 110.),
-                ("Hops", 68.),
-                ("Source", -1.),
+                ("Sources", 80.),
+                ("Offers", 70.),
+                ("First source", -1.),
             ],
             ui.available_height(),
             "Select a search to see matching files.",

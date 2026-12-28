@@ -5,7 +5,10 @@ use libudx::UdxRuntime;
 use peeroxide_dht::{
     crypto::hash,
     holepuncher::Holepuncher,
-    hyperdht::{self, HyperDhtConfig, HyperDhtHandle, KeyPair, PeerConnection, ServerEvent},
+    hyperdht::{
+        self, ConnectOpts, HyperDhtConfig, HyperDhtHandle, KeyPair, PeerConnection, ServerEvent,
+        StreamLimits,
+    },
     hyperdht_messages::*,
     messages::Ipv4Peer,
     noise::Keypair,
@@ -27,6 +30,17 @@ use tokio::{
 
 pub type Key = [u8; 32];
 pub type Connection = PeerConnection;
+pub(crate) type Relays = Vec<Ipv4Peer>;
+pub(crate) type Candidates = HashMap<Key, Relays>;
+const SEARCH: StreamLimits = StreamLimits::constrained();
+const TRANSFER: StreamLimits = StreamLimits::mobile();
+
+pub(crate) fn transfer_limits(conn: &Connection) {
+    let stream = conn.stream.get_ref();
+    stream.set_read_buffer_limit(TRANSFER.read_buffer_limit);
+    stream.set_write_buffer_limit(TRANSFER.write_buffer_limit);
+}
+
 type Reply = oneshot::Sender<Option<Vec<u8>>>;
 const SETUP: Duration = Duration::from_secs(30);
 fn topic() -> Key {
@@ -75,6 +89,21 @@ impl Transport {
         let _ = self.dht.unannounce(topic(), &self.identity).await;
     }
     pub async fn refresh(&self, ultra: bool, lookup: bool) -> Result<Vec<Key>> {
+        Ok(self
+            .discover_peers(ultra, lookup)
+            .await?
+            .unwrap_or_default()
+            .into_keys()
+            .collect())
+    }
+
+    // None means a renewal without a lookup. An empty map means the DHT
+    // actually answered and had no other ultrapeers to offer.
+    pub(crate) async fn discover_peers(
+        &self,
+        ultra: bool,
+        lookup: bool,
+    ) -> Result<Option<Candidates>> {
         self.dht.bootstrapped().await?;
         self.dht
             .announce(hash(&self.key()), &self.identity, &[])
@@ -85,23 +114,54 @@ impl Transport {
                 .await?;
         }
         if !lookup {
-            return Ok(vec![]);
+            return Ok(None);
         }
-        Ok(self
-            .dht
-            .lookup(topic())
-            .await?
-            .into_iter()
-            .flat_map(|r| r.peers)
-            .map(|p| p.public_key)
-            .filter(|k| *k != self.key())
-            .collect())
+        let found = self.dht.lookup_with_replies(topic()).await?;
+        ensure!(found.replies > 0, "no DHT nodes answered the lookup");
+        let mut candidates = Candidates::new();
+        for peer in found.results.into_iter().flat_map(|r| r.peers) {
+            if peer.public_key == self.key() {
+                continue;
+            }
+            let relays = candidates.entry(peer.public_key).or_default();
+            for addr in peer.relay_addresses {
+                if relays.len() == 3 {
+                    break;
+                }
+                if !relays.contains(&addr) {
+                    relays.push(addr);
+                }
+            }
+        }
+        Ok(Some(candidates))
     }
     pub async fn connect(&self, key: Key, wait: Duration) -> Result<Connection> {
+        self.open(key, wait, &[], TRANSFER).await
+    }
+    pub(crate) async fn connect_search(
+        &self,
+        key: Key,
+        wait: Duration,
+        relays: &[Ipv4Peer],
+    ) -> Result<Connection> {
+        self.open(key, wait, relays, SEARCH).await
+    }
+    async fn open(
+        &self,
+        key: Key,
+        wait: Duration,
+        relays: &[Ipv4Peer],
+        limits: StreamLimits,
+    ) -> Result<Connection> {
         ensure!(self.key() != key, "cannot dial self");
-        let c = timeout(wait, self.dht.connect(&self.identity, key, &self.runtime))
-            .await
-            .context("connection timed out")??;
+        let options = ConnectOpts::default().with_limits(limits);
+        let c = timeout(
+            wait,
+            self.dht
+                .connect_with_options(&self.identity, key, relays, &self.runtime, options),
+        )
+        .await
+        .context("connection timed out")??;
         ensure!(c.remote_public_key == key, "wrong peer");
         Ok(c)
     }
@@ -241,8 +301,9 @@ impl Transport {
         let noise = noise.finalize()?;
         ensure!(noise.remote_public_key != self.key(), "self connection");
         let stream = self.runtime.create_stream(id).await?;
-        stream.set_read_buffer_limit(Some(2 << 20));
-        stream.set_write_buffer_limit(Some(2 << 20));
+        // Start small until the first message identifies a transfer.
+        stream.set_read_buffer_limit(SEARCH.read_buffer_limit);
+        stream.set_write_buffer_limit(SEARCH.write_buffer_limit);
         let (tx, rx) = oneshot::channel();
         if dial {
             let addr = forwarded.unwrap_or(from);

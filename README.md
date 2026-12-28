@@ -4,6 +4,8 @@ Hypertella is a small peer-to-peer file sharing app for **Windows, macOS and Lin
 
 **Hypertella is an experimental prototype.** You may be one of only a few people online. The easiest way to try it is to [share a file with a friend](#share-a-file-with-a-friend).
 
+![Remember Gnutella? Well it's back, in HyperDHT form!](docs/pog.jpg)
+
 ## Download and install
 
 One download includes both the desktop app and the terminal client.
@@ -45,6 +47,10 @@ Click **Stop** to disconnect. To stop sharing just one file, move it out of the 
 
 Once you see connections in **Peers**, type a few words such as `field recordings` into **Search** and press Enter. Hypertella matches words in file and folder names. Peers that receive a search can read its terms.
 
+Hypertella shows one row for files with the same SHA-256 and size. **Sources** counts the peers offering the file. **Offers** includes alternate filenames. Click **Download** to save one copy. If a transfer stalls, Hypertella can continue from another known source.
+
+- Click **Sources…** to see all known filenames and peers. Select a name and click **Download copy** to save it separately.
+- Click **Find more sources** in that list to search for the same file under any name. Matching replies also help unfinished downloads.
 - Select a result and click **Browse source** to see what else that person shares.
 - Click **Copy URN** to copy the file’s exact identifier. Paste it into **Search** to find identical copies under different names.
 - To keep a download out of your public listing, click **Save as…** and choose a location outside your shared folder.
@@ -57,7 +63,7 @@ Open **Downloads** to check progress, pause a transfer or resume it later. Doubl
 
 ![Downloads showing four completed files and a fifth transfer in progress](docs/downloads.png)
 
-Closing the window saves your queue and quits. On Linux with a compatible X11 tray, **To tray** keeps transfers running in the background. Click the tray icon to reopen the window.
+Closing the window saves your queue and quits. On Linux with a visible X11 tray icon, minimize the window or click **To tray** to keep transfers running in the background. Click the icon to reopen the window. If the panel goes away, Hypertella reopens the window. Without a tray icon, minimizing keeps the window in the taskbar.
 
 ## Use the terminal
 
