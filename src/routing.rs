@@ -104,6 +104,8 @@ pub struct Search {
     pub number: u64,
     pub text: String,
     pub status: &'static str,
+    pub error: Option<String>,
+    pub queries_sent: Option<usize>,
     pub hits: Vec<Hit>,
     files: HashSet<(wire::Hash, u64)>,
     exact: Option<wire::Hash>,
@@ -253,6 +255,8 @@ impl Router {
             number,
             text,
             status: "active",
+            error: None,
+            queries_sent: None,
             hits: vec![],
             files: HashSet::new(),
             exact: None,
@@ -288,7 +292,7 @@ impl Router {
             });
         }
         self.remember(id, None);
-        self.broadcast(
+        let sent = self.broadcast(
             None,
             q,
             Packet {
@@ -300,15 +304,17 @@ impl Router {
                 data: &q.encode(),
             },
         );
+        let s = &mut self.searches[index];
+        *s.queries_sent.get_or_insert(0) += sent;
     }
-    fn broadcast(&mut self, from: Option<u64>, q: &Query, p: Packet<'_>) {
+    fn broadcast(&mut self, from: Option<u64>, q: &Query, p: Packet<'_>) -> usize {
         if from.is_some() && !self.ultra {
-            return;
+            return 0;
         }
         let delta = u8::from(from.is_some());
         let hops = p.hops + delta;
         if hops >= MAX_HOPS {
-            return;
+            return 0;
         }
         let ttl = p.ttl - delta;
         let mut mesh = vec![];
@@ -335,6 +341,7 @@ impl Router {
             .into_iter()
             .zip(plan.mesh)
             .chain(leaves.into_iter().take(plan.leaves).map(|peer| (peer, 1)));
+        let mut sent = 0;
         for (peer, budget) in recipients {
             let packet = Packet {
                 ttl: if peer.ultra { ttl } else { 1 },
@@ -344,10 +351,12 @@ impl Router {
             };
             if (from.is_none() || self.forward.allow()) && peer.send(packet.encode()) {
                 self.stats.sent += 1;
+                sent += 1;
             } else {
                 self.stats.dropped += 1
             }
         }
+        sent
     }
     pub fn receive(&mut self, from: u64, bytes: &[u8]) -> Result<Option<crate::Event>> {
         let p = wire::packet(bytes)?;
@@ -501,17 +510,48 @@ mod tests {
             hops: 0,
             ttl,
             budget,
-            data: &Query::new("cats").unwrap().encode(),
+            data: &Query::new("kittens").unwrap().encode(),
         }
         .encode()
+    }
+    #[test]
+    fn short_terms_do_not_filter_five_byte_routes() {
+        let mut r = router(true);
+        let mut leaf = add(&mut r, 1, false, "birds");
+        r.search("mp3", 1).unwrap();
+        assert!(leaf.try_recv().is_ok());
+        r.search("mp3 music", 1).unwrap();
+        assert!(leaf.try_recv().is_err());
+    }
+
+    #[test]
+    fn query_count_excludes_filtered_rounds() {
+        let mut r = router(true);
+        let mut leaf = add(&mut r, 1, false, "birds");
+        r.search("audio", 3).unwrap();
+        for _ in 0..2 {
+            assert_eq!(r.searches[0].status, "active");
+            r.searches[0].next.as_mut().unwrap().at = Instant::now();
+            r.prune();
+        }
+        assert!(leaf.try_recv().is_err());
+        assert_eq!(r.searches[0].queries_sent, Some(0));
+
+        r.search("audio", 2).unwrap();
+        r.peers.get_mut(&1).unwrap().table.add("audio");
+        r.searches[1].next.as_mut().unwrap().at = Instant::now();
+        r.prune();
+        assert!(leaf.try_recv().is_ok());
+        assert_eq!(r.searches[1].queries_sent, Some(1));
+        assert_eq!(r.searches[1].status, "active");
     }
     #[test]
     fn terminal_filter_and_duplicate_suppression() {
         let mut r = router(true);
         let _sender = add(&mut r, 1, false, "birds");
-        let mut match_mesh = add(&mut r, 2, true, "cats");
-        let mut miss_mesh = add(&mut r, 3, true, "dogs");
-        let mut leaf = add(&mut r, 4, false, "cats");
+        let mut match_mesh = add(&mut r, 2, true, "kittens");
+        let mut miss_mesh = add(&mut r, 3, true, "puppies");
+        let mut leaf = add(&mut r, 4, false, "kittens");
         r.receive(1, &query(1, 2, 12)).unwrap();
         assert!(match_mesh.try_recv().is_ok());
         assert!(miss_mesh.try_recv().is_err());
@@ -521,24 +561,24 @@ mod tests {
         r.receive(1, &query(2, 3, 12)).unwrap();
         assert!(miss_mesh.try_recv().is_ok());
         r.refresh();
-        assert!(r.aggregate.matches(&Query::new("cats").unwrap().bits));
-        assert!(!r.aggregate.matches(&Query::new("dogs").unwrap().bits));
+        assert!(r.aggregate.matches(&Query::new("kittens").unwrap().bits));
+        assert!(!r.aggregate.matches(&Query::new("puppies").unwrap().bits));
         r.peers.remove(&4);
         r.refresh();
-        assert!(!r.aggregate.matches(&Query::new("cats").unwrap().bits));
+        assert!(!r.aggregate.matches(&Query::new("kittens").unwrap().bits));
     }
     #[test]
     fn terminal_leaves_and_exhausted_budgets() {
         let mut r = router(false);
-        let _sender = add(&mut r, 1, true, "cats");
-        let mut rx = add(&mut r, 2, true, "cats");
+        let _sender = add(&mut r, 1, true, "kittens");
+        let mut rx = add(&mut r, 2, true, "kittens");
         r.receive(1, &query(1, 3, 16)).unwrap();
         assert!(rx.try_recv().is_err());
         r.ultra = true;
         r.receive(1, &query(2, 3, 1)).unwrap();
         assert!(rx.try_recv().is_err());
         let mut peers: Vec<_> = (3..143)
-            .map(|id| add(&mut r, id, id < 43, "cats"))
+            .map(|id| add(&mut r, id, id < 43, "kittens"))
             .collect();
         peers.push(rx);
         r.receive(1, &query(3, 3, 64)).unwrap();

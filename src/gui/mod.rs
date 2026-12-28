@@ -102,6 +102,7 @@ pub fn launch(file: Option<PathBuf>) -> Result<()> {
 enum Tab {
     Search,
     Downloads,
+    Uploads,
     Peers,
     Shares,
     Diagnostics,
@@ -129,6 +130,8 @@ struct State {
     queries: Table,
     results: Table,
     jobs: Table,
+    uploads: Table,
+    uploads_seen: u64,
     peer: String,
     peers: Table,
     blocked: Table,
@@ -240,6 +243,12 @@ impl Desktop {
             Queries(rows) => self.state.queries.replace(rows),
             Results(rows) => self.state.results.replace(rows),
             Jobs(rows) => self.state.jobs.replace(rows),
+            Uploads(rows, started) => {
+                self.state.uploads.replace(rows);
+                if self.tab == Tab::Uploads {
+                    self.state.uploads_seen = started;
+                }
+            }
             Queued(id) => {
                 self.switch(Tab::Downloads);
                 self.note(format!("Queued {id}"), false);
@@ -329,15 +338,24 @@ impl Desktop {
             ui.spacing_mut().item_spacing.x = 3.;
             let y = ui.cursor().top() + 32.;
             ui.painter().hline(ui.max_rect().x_range(), y, (1., BORDER));
-            for (tab, label) in [
+            let uploads = match &self.state.status {
+                Some(s) if s.active_uploads > 0 => format!("Uploads ({})", s.active_uploads),
+                Some(s) if s.uploads_started > self.state.uploads_seen => "Uploads  •".into(),
+                _ => "Uploads".into(),
+            };
+            let tabs = [
                 (Tab::Search, "Search"),
                 (Tab::Downloads, "Downloads"),
+                (Tab::Uploads, uploads.as_str()),
                 (Tab::Peers, "Peers"),
                 (Tab::Shares, "Shares"),
                 (Tab::Diagnostics, "Diagnostics"),
                 (Tab::Profile, "Profile"),
-            ] {
-                if tab_button(ui, label, tab == self.tab) {
+            ];
+            let width = ((ui.available_width() - 3. * (tabs.len() - 1) as f32) / tabs.len() as f32)
+                .min(112.);
+            for (tab, label) in tabs {
+                if tab_button(ui, label, tab == self.tab, width) {
                     self.switch(tab);
                 }
             }
@@ -421,6 +439,7 @@ impl Desktop {
                         });
                     }
                     Dialog::Details(title, body) => {
+                        ui.set_width(610.);
                         ui.heading(title.as_str());
                         ScrollArea::vertical()
                             .max_height(ctx.content_rect().height() * 0.65)
@@ -518,6 +537,7 @@ impl eframe::App for Desktop {
                 ui.add_enabled_ui(!self.busy, |ui| match self.tab {
                     Tab::Search => self.search(ui),
                     Tab::Downloads => self.downloads(ui),
+                    Tab::Uploads => self.uploads(ui),
                     Tab::Peers => self.peers(ui),
                     Tab::Shares => self.shares(ui),
                     Tab::Diagnostics => self.diagnostics(ui),

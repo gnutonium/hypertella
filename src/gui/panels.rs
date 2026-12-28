@@ -78,6 +78,13 @@ impl Desktop {
                 }
             }
         });
+        let empty = self
+            .state
+            .queries
+            .current()
+            .map_or("Select a search to see matching files.", |row| {
+                row[4].as_str()
+            });
         if self.state.results.show(
             ui,
             "results",
@@ -90,11 +97,59 @@ impl Desktop {
                 ("First source", -1.),
             ],
             ui.available_height(),
-            "Select a search to see matching files.",
+            empty,
         ) == Some(true)
             && let Some(n) = self.state.results.number()
         {
             self.send(Action::Result(n));
+        }
+    }
+    pub(super) fn uploads(&mut self, ui: &mut Ui) {
+        let uploads = &mut self.state.uploads;
+        let mut details = false;
+        ui.horizontal(|ui| {
+            let selected = uploads.current();
+            details = button(ui, "Details", selected.is_some());
+            if button(ui, "Copy peer key", selected.is_some())
+                && let Some(row) = selected
+            {
+                ui.ctx().copy_text(row[2].clone());
+            }
+            ui.colored_label(
+                MUTED,
+                "Active uploads and the last 100 finished requests this session",
+            );
+        });
+        let double_clicked = uploads.show(
+            ui,
+            "uploads",
+            &[
+                ("ID", 52.),
+                ("Filename", -1.5),
+                ("Peer key", -1.),
+                ("State", 120.),
+                ("Progress", 85.),
+                ("Sent", 96.),
+                ("Requested", 103.),
+                ("Start (UTC)", 98.),
+            ],
+            ui.available_height() - 34.,
+            "Uploads appear here when a peer requests one of your files.",
+        ) == Some(true);
+        if let Some(row) = uploads.current() {
+            ui.add(Label::new(format!("Peer  {}", row[2])).truncate())
+                .on_hover_text(&row[2]);
+            if details || double_clicked {
+                self.dialog = Some(Dialog::Details(
+                    format!("Upload {}", row[0]),
+                    row[8].clone(),
+                ));
+            }
+        } else {
+            ui.colored_label(
+                MUTED,
+                "Sent means the stream accepted the bytes. Acknowledged means the peer’s transport confirmed receipt.",
+            );
         }
     }
     pub(super) fn downloads(&mut self, ui: &mut Ui) {

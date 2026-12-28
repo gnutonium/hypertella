@@ -16,12 +16,12 @@ Both automatic promotion paths sample [available RAM](src/memory.rs) only when p
 
 ## Frames
 
-Each encrypted message is one frame. Integers are unsigned and little endian. Numbers in brackets below are byte counts. Single-byte fields omit the count. The first byte selects the type. The version byte is `1`.
+Each encrypted message is one frame. Integers are unsigned and little endian. Numbers in brackets below are byte counts. Single-byte fields omit the count. The first byte selects the type. The version byte is `1`. During the research preview, the wire format can change incompatibly within v1. Peers using different bitmap sizes can discover each other but will reject each other's ROUTE frames.
 
 | Type | Fields following the type byte |
 | --- | --- |
 | 1 HELLO | version, role (0 leaf or 1 ultra), free leaf slots, free mesh slots |
-| 2 ROUTE | replacement bitmap [8192] |
+| 2 ROUTE | replacement bitmap [32768] |
 | 3 QUERY | TTL, hops, random ID [16], credits [2], query |
 | 4 HIT | TTL, hops, query ID [16], result group on search streams. Only the result group on browse streams |
 | 5 BROWSE | version |
@@ -37,11 +37,13 @@ After HELLO, a leaf sends its ROUTE to its ultrapeer. Two ultrapeers exchange RO
 
 [Tokenization](src/qrp.rs) applies NFKD, strips U+0300 through U+036F, lowercases, splits on non-alphanumeric characters and drops empty terms. Every query term must be a substring of a token from the same relative file path. Archive contents are excluded.
 
-For each overlapping three-byte window of a normalized token, read the first two SHA-256 bytes as a little-endian integer and reduce modulo 57,344. Set that bit, least significant bit first within a byte. Reserve the top 8,192 bits for exact content searches. Set bit 57,344 plus the low 13 bits of the first little-endian 16 bits of the content hash. Unique file hashes cannot saturate the text partition.
+Each peer uses one fixed 32 KiB bitmap. For each overlapping five-byte window in a normalized token’s UTF-8 encoding, read the first four SHA-256 bytes as a little-endian integer and reduce modulo 229,376. Set that bit, least significant bit first within a byte. Reserve the top 32,768 bits for exact content searches. Set bit 229,376 plus the low 15 bits of the first little-endian 32 bits of the content hash. Unique file hashes cannot saturate the text partition.
 
-A name query requires all its trigram bits. Terms under three bytes impose no filter. An exact query requires its hash bit. Collisions, saturation and combining multiple files can give false positives. Stale summaries can temporarily hide new shares. Summaries can reveal probable term or hash membership.
+A name query requires every five-byte window bit. Terms under five bytes impose no routing restriction. The local filename matcher still checks them. An exact query requires its hash bit. Collisions, saturation and combining multiple files can give false positives. Stale summaries can temporarily hide new shares. Summaries can reveal probable term or hash membership.
 
 An ultrapeer ORs its local table with those of attached leaves only. The node batches changes and sends changed aggregates at most once per second, apart from session initialization and catch-up. Only terminal leaf deliveries and the last mesh hop use the recipient filter. Earlier mesh hops can reach files outside the next neighbor's summary.
+
+At the default limits of 100 leaves and 40 ultrapeer neighbors, an ultrapeer retains 142 bitmaps including its local and aggregate tables. Their payloads use 4.4375 MiB regardless of how many bits are set. Handshake snapshots and queued updates take additional memory while in flight.
 
 ## Bounded searches
 

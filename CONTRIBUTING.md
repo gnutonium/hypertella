@@ -16,6 +16,16 @@ To install locally with Cargo, run `cargo install --locked --path .`. After a lo
 
 The integration tests start a private HyperDHT on loopback UDP, create temporary profiles, and exchange real messages. They need local sockets. Run `cargo test --locked --test network -- --nocapture` to see which peers handle a search. For manual testing, use separate profiles and share only disposable files.
 
+### Diagnose a live browse
+
+With the desktop running as an ultrapeer, use the two public keys from Diagnostics. The first identifies the desktop and the second identifies the peer to browse.
+
+```sh
+cargo run --locked --no-default-features --example browse_peer -- <desktop-public-key> <remote-public-key>
+```
+
+This contacts the public HyperDHT with a temporary identity and an empty shared folder. The harness checks both DHT records, tries an `mp3` search through the desktop, and browses each key directly. It prints timings and offer counts without listing filenames or downloading anything. A lookup can succeed even if a peer can no longer accept a direct connection. A successful empty listing means the peer returned zero offers.
+
 ## Desktop, terminal and library
 
 The default `gui` feature includes the desktop and terminal in one executable. Run `cargo run -- --cli` to skip window initialization. For a terminal-only source build, use `cargo build --release --locked --no-default-features --features cli`. The container uses this configuration.

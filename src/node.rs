@@ -32,6 +32,7 @@ pub struct Node {
     pub profile: Profile,
     pub router: Router,
     pub queue: Queue,
+    pub(crate) uploads: crate::uploads::Uploads,
     net: Transport,
     links: HashMap<u64, Link>,
     next: u64,
@@ -81,6 +82,7 @@ impl Node {
             profile,
             router,
             queue,
+            uploads: Default::default(),
             net,
             links: HashMap::new(),
             next: 1,
@@ -182,12 +184,12 @@ impl Node {
             id,
             local: self.net.key(),
             ultra: self.router.ultra,
-            advertised: self.router.aggregate.clone(),
             capacity: capacity(&self.router, cfg),
             rotate: Instant::now() >= self.rotate_at
                 && crate::overlay::replacement(&self.router, cfg).is_some(),
             cfg: cfg.clone(),
             tx: self.tx.clone(),
+            uploads: self.uploads.clone(),
         };
         self.links.insert(
             id,
@@ -200,6 +202,7 @@ impl Node {
                     self.net.clone(),
                     k,
                     self.router.catalog.clone(),
+                    self.router.aggregate.clone(),
                 )),
             },
         );
@@ -543,7 +546,9 @@ impl Node {
                 Ok(n)
             }
             Err(error) => {
-                self.router.searches.last_mut().unwrap().status = "failed";
+                let search = self.router.searches.last_mut().unwrap();
+                search.status = "failed";
+                search.error = Some(format!("{error:#}"));
                 Err(error)
             }
         }

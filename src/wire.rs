@@ -73,7 +73,7 @@ pub fn packet(mut buf: &[u8]) -> Result<Packet<'_>> {
 pub struct Query {
     pub text: String,
     pub terms: Vec<String>,
-    pub bits: Vec<u16>,
+    pub bits: Vec<u32>,
     pub hash: Option<Hash>,
 }
 impl Query {

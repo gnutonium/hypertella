@@ -61,6 +61,8 @@ Hypertella shows one row for files with the same SHA-256 and size. **Sources** c
 
 Open **Downloads** to check progress, pause a transfer or resume it later. Double-click a row to see the destination, sources and any errors. **Remove** deletes an unfinished file, so choose **Pause** if you want to keep your progress.
 
+Open **Uploads** to see which files peers are getting from you. The tab shows the number of active uploads or a dot for new activity since your last visit. Double-click a row for the full peer key, times and requested byte range. **Sent** means Hypertella wrote the requested bytes to the stream. **Acknowledged** means the peer’s transport confirmed receipt. Peers do not report whether they saved or verified the file. The last 100 finished requests stay visible until you stop the client.
+
 ![Downloads showing four completed files and a fifth transfer in progress](docs/downloads.png)
 
 Closing the window saves your queue and quits. On Linux with a visible X11 tray icon, minimize the window or click **To tray** to keep transfers running in the background. Click the icon to reopen the window. If the panel goes away, Hypertella reopens the window. Without a tray icon, minimizing keeps the window in the taskbar.

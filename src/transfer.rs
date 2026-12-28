@@ -52,6 +52,17 @@ pub async fn serve(
     key: Key,
     idle: Duration,
 ) -> Result<()> {
+    serve_inner(c, first, library, key, idle, None).await
+}
+
+pub(crate) async fn serve_inner(
+    c: &mut Connection,
+    first: Vec<u8>,
+    library: Arc<Catalog>,
+    key: Key,
+    idle: Duration,
+    tracking: Option<(&crate::uploads::Uploads, u64)>,
+) -> Result<()> {
     if first == [BROWSE, VERSION] {
         for group in library.files[..library.files.len().min(LIST_LIMIT)].chunks(MAX_HITS) {
             let offers: Vec<_> = group.iter().map(|s| &s.offer).collect();
@@ -71,12 +82,15 @@ pub async fn serve(
     if start + len > share.offer.file_size {
         return send(c, &[ERROR, 3], idle).await;
     }
-    let Some(file) = library
-        .copies(&hash)
-        .find_map(|copy| copy.open(&library.root).ok())
-    else {
+    let Some((file, offer)) = library.copies(&hash).find_map(|copy| {
+        copy.open(&library.root)
+            .ok()
+            .map(|file| (file, &copy.offer))
+    }) else {
         return send(c, &[ERROR, 2], idle).await;
     };
+    let upload =
+        tracking.map(|(uploads, id)| uploads.start(id, c.remote_public_key, offer, start, len));
     drop(library);
     let mut file = tokio::fs::File::from_std(file);
     file.seek(SeekFrom::Start(start)).await?;
@@ -90,15 +104,28 @@ pub async fn serve(
         file.read_exact(&mut buf[1..=n]).await?;
         send(c, &buf[..=n], idle).await?;
         left -= n as u64;
+        if let Some(upload) = &upload {
+            upload.progress(len - left);
+        }
+    }
+    if let Some(upload) = upload {
+        upload.finish();
     }
     Ok(())
 }
 pub async fn browse(net: &Transport, cfg: &Config, key: Key) -> Result<Vec<Offer>> {
-    let mut c = net.connect(key, cfg.wait()).await?;
-    send(&mut c, &[BROWSE, VERSION], cfg.idle()).await?;
+    let mut c = net
+        .connect(key, cfg.wait())
+        .await
+        .context("Could not connect for browse")?;
+    send(&mut c, &[BROWSE, VERSION], cfg.idle())
+        .await
+        .context("Could not send browse request")?;
     let mut list = vec![];
     loop {
-        let frame = read(&mut c, cfg.idle()).await?;
+        let frame = read(&mut c, cfg.idle())
+            .await
+            .context("Could not read peer listing")?;
         match &frame[..] {
             [DATA] => return Ok(list),
             [HIT, data @ ..] => {

@@ -4,7 +4,7 @@ mod gui;
 mod terminal;
 use anyhow::{Context, Result, bail, ensure};
 use commands::Shell;
-use hypertella::{Client, Profile};
+use hypertella::{Client, Event, Profile};
 use std::{
     collections::VecDeque,
     io::{self, IsTerminal, Write},
@@ -112,6 +112,24 @@ async fn shutdown() {
     }
     let _ = tokio::signal::ctrl_c().await;
 }
+fn monitor_visible(event: &Event, ignored: &[String], enabled: bool) -> bool {
+    matches!(event, Event::ScanError(_))
+        || (enabled && !ignored.iter().any(|name| name == event.name()))
+}
+
+#[test]
+fn monitor_always_shows_scan_errors() {
+    let ignored = ["SCAN_ERROR".into(), "SCAN_COMPLETE".into()];
+    let error = Event::ScanError("unreadable folder".into());
+    assert!(monitor_visible(&error, &ignored, false));
+    assert!(monitor_visible(&error, &ignored, true));
+    assert!(monitor_visible(
+        &Event::RoleChanged { ultra: true },
+        &ignored,
+        true
+    ));
+}
+
 async fn run(client: &mut Client, mut scripts: VecDeque<String>, ignored: &[String]) -> Result<()> {
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let mut shell = Shell::default();

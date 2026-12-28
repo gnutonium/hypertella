@@ -90,7 +90,7 @@ async fn routed_search_and_native_transfer() {
                 fs::write(p.shared.join("needle.bin"), &bytes).unwrap()
             }
             if name == "unrelated" {
-                fs::write(p.shared.join("haystack.txt"), b"haystack").unwrap()
+                fs::write(p.shared.join("nee eed edl dle.txt"), b"haystack").unwrap()
             }
             nodes.push(Node::start(p).await.unwrap());
             for _ in 0..12 {
@@ -123,6 +123,14 @@ async fn routed_search_and_native_transfer() {
             }
             pump(&mut nodes).await;
         }
+        let bits = hypertella::wire::Query::new("needle").unwrap().bits;
+        assert!(
+            nodes[0]
+                .router
+                .peers
+                .values()
+                .any(|p| p.ultra && p.table.matches(&bits))
+        );
         let search = nodes[2].router.search("needle", 2).unwrap();
         for _ in 0..300 {
             let logs = pump(&mut nodes).await;

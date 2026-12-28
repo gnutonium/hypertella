@@ -87,6 +87,20 @@ pub enum Action {
 }
 
 pub type Row = Vec<String>;
+
+fn empty_results(search: &hypertella::SearchInfo) -> String {
+    if let Some(error) = &search.error {
+        return error.clone();
+    }
+    match (search.queries_sent, search.status) {
+        (None, "complete") => "This peer returned an empty file list.".into(),
+        (Some(0), "active") => "No queries sent yet.".into(),
+        (Some(0), _) => "No queries were sent.".into(),
+        (Some(_), "active") => "Waiting for matching files…".into(),
+        _ => "No matching files returned.".into(),
+    }
+}
+
 pub enum Update {
     Profile(Info),
     Online(String),
@@ -102,6 +116,7 @@ pub enum Update {
     Results(Vec<Row>),
     Sources(Vec<Row>),
     Jobs(Vec<Row>),
+    Uploads(Vec<Row>, u64),
     Queued(String),
     Peers(Vec<Row>, Vec<Row>),
     Resolved(String),
@@ -117,6 +132,7 @@ struct Worker {
     tx: SyncSender<Update>,
     path: PathBuf,
     client: Option<Client>,
+    ignored_events: Vec<String>,
     browsing: Vec<Request<u64>>,
     tab: Tab,
     query: Option<u64>,
@@ -144,11 +160,50 @@ fn size(n: u64) -> String {
     unreachable!()
 }
 
+fn upload_row(u: &hypertella::Upload) -> Row {
+    use hypertella::UploadState;
+    let state = match u.state {
+        UploadState::Sending => "sending",
+        UploadState::Sent => "sent",
+        UploadState::Acknowledged => "acknowledged",
+        UploadState::Interrupted => "interrupted",
+    };
+    let progress = if u.requested > 0 {
+        format!("{:.1}%", 100. * u.sent as f64 / u.requested as f64)
+    } else if matches!(u.state, UploadState::Sent | UploadState::Acknowledged) {
+        "100%".into()
+    } else {
+        "0%".into()
+    };
+    let started = humantime::format_rfc3339_seconds(u.started).to_string();
+    let ended = u
+        .finished
+        .map(|t| humantime::format_rfc3339_seconds(t).to_string())
+        .unwrap_or_else(|| "In progress".into());
+    let key = hex::encode(u.peer);
+    let details = format!(
+        "{}\nPeer  {key}\n\nState      {state}\nStarted    {started}\nFinished   {ended}\nFile size  {} bytes\nRequested  {} bytes from offset {}\nSent       {} bytes",
+        u.file_name, u.file_size, u.requested, u.offset, u.sent
+    );
+    row![
+        u.id,
+        u.file_name,
+        key,
+        state,
+        progress,
+        size(u.sent),
+        size(u.requested),
+        &started[11..19],
+        details
+    ]
+}
+
 pub fn run(path: PathBuf, rx: Receiver<Action>, tx: SyncSender<Update>) -> Result<()> {
     let mut app = Worker {
         tx,
         path,
         client: None,
+        ignored_events: vec![],
         browsing: vec![],
         tab: Tab::Search,
         query: None,
@@ -274,6 +329,7 @@ impl Worker {
                     self.profile(p)?;
                     bail!("Shared folder changed. Review the path before starting.")
                 }
+                self.ignored_events = p.cfg().monitor_ignore_events.clone();
                 let c = Client::start(p)?;
                 self.send(Update::Online(hex::encode(c.public_key())));
                 self.client = Some(c);
@@ -396,7 +452,9 @@ impl Worker {
                 }
                 _ => {}
             }
-            log.push(e.to_string());
+            if crate::monitor_visible(&e, &self.ignored_events, true) {
+                log.push(e.to_string());
+            }
         }
         if !log.is_empty() {
             self.send(Update::Log(log));
@@ -420,13 +478,14 @@ impl Worker {
         let c = self.client.as_ref().unwrap();
         let status = c.status().wait()?;
         let scanning = status.scan_progress.is_some();
+        let uploads_started = status.uploads_started;
         self.send(Update::Status(status));
         match self.tab {
             Tab::Search => {
                 let qs = c.searches().wait()?;
                 self.send(Update::Queries(
                     qs.iter()
-                        .map(|s| row![s.number, s.text, s.results, s.status])
+                        .map(|s| row![s.number, s.text, s.results, s.status, empty_results(s)])
                         .collect(),
                 ));
                 if let Some(q) = qs.iter().find(|q| Some(q.number) == self.query) {
@@ -483,6 +542,10 @@ impl Worker {
                         .collect(),
                 ));
             }
+            Tab::Uploads => self.send(Update::Uploads(
+                c.uploads().wait()?.iter().map(upload_row).collect(),
+                uploads_started,
+            )),
             Tab::Peers => {
                 let peers = c
                     .peers()
@@ -540,6 +603,47 @@ impl Worker {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn ignored_scan_still_updates_shares() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profile.json");
+        let p = Profile::configure(
+            &path,
+            Config {
+                bootstrap: Some(vec![]),
+                monitor_ignore_events: vec!["SCAN_COMPLETE".into()],
+                ..Config::default()
+            },
+        )?;
+        std::fs::write(p.shared.join("sample.txt"), b"hello")?;
+        let (tx, commands) = mpsc::sync_channel(8);
+        let (updates, rx) = mpsc::sync_channel(32);
+        let worker = std::thread::spawn(move || run(path, commands, updates));
+        tx.send(Action::Start(p.shared)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut scanned = false;
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))? {
+                Update::Log(lines) => {
+                    assert!(!lines.iter().any(|line| line.starts_with("SCAN_COMPLETE ")));
+                }
+                Update::Status(status) if !scanned && status.scan_progress.is_none() => {
+                    scanned = true;
+                    tx.send(Action::Tab(Tab::Shares)).unwrap();
+                }
+                Update::Shares(rows, _, 1) => {
+                    assert_eq!(rows[0][1], "sample.txt");
+                    break;
+                }
+                Update::Error(e) => bail!("{e}"),
+                _ => {}
+            }
+        }
+        drop(tx);
+        drop(rx);
+        worker.join().unwrap()
+    }
 
     #[test]
     fn offline_profile_and_single_action_start() -> Result<()> {

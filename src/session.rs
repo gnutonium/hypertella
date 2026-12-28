@@ -32,9 +32,9 @@ pub struct Session {
     pub capacity: Capacity,
     pub rotate: bool,
     pub relays: Relays,
-    pub advertised: Table,
     pub cfg: Config,
     pub tx: Events,
+    pub uploads: crate::uploads::Uploads,
 }
 pub fn hello(ultra: bool, c: Capacity) -> [u8; 5] {
     [HELLO, VERSION, ultra as u8, c.leaves, c.mesh]
@@ -68,6 +68,7 @@ impl Session {
         net: Transport,
         key: Key,
         catalog: Arc<Catalog>,
+        advertised: Table,
     ) {
         let result = async {
             let outbound = incoming.is_none();
@@ -83,9 +84,19 @@ impl Session {
             let first = read(&mut conn, wait).await?;
             if !outbound && first.first() != Some(&HELLO) {
                 transfer_limits(&conn);
-                let result =
-                    transfer::serve(&mut conn, first, catalog, self.local, self.cfg.idle()).await;
-                let _ = timeout(wait, conn.stream.shutdown()).await;
+                let result = transfer::serve_inner(
+                    &mut conn,
+                    first,
+                    catalog,
+                    self.local,
+                    self.cfg.idle(),
+                    Some((&self.uploads, self.id)),
+                )
+                .await;
+                let shutdown = timeout(wait, conn.stream.shutdown()).await;
+                if result.is_ok() && matches!(shutdown, Ok(Ok(()))) {
+                    self.uploads.acknowledge(self.id);
+                }
                 return result;
             }
             drop(catalog);
@@ -104,17 +115,23 @@ impl Session {
                 }
                 send(&mut conn, &greeting, wait).await?
             }
-            self.search(conn, ultra, cap).await
+            self.search(conn, ultra, cap, advertised).await
         }
         .await;
         let _ = self
             .emit(Event::Closed(result.err().map(|e| e.to_string())))
             .await;
     }
-    async fn search(&self, mut conn: Connection, ultra: bool, capacity: Capacity) -> Result<()> {
+    async fn search(
+        &self,
+        mut conn: Connection,
+        ultra: bool,
+        capacity: Capacity,
+        advertised: Table,
+    ) -> Result<()> {
         let wait = self.cfg.wait();
         if ultra {
-            send(&mut conn, &publish(&self.advertised), wait).await?
+            send(&mut conn, &publish(&advertised), wait).await?
         }
         let initial = if self.ultra {
             table(&read(&mut conn, wait).await?)?
@@ -127,7 +144,7 @@ impl Session {
             capacity,
             out,
             table: initial,
-            published: self.advertised.clone(),
+            published: advertised,
         })
         .await?;
         let (mut reader, mut writer) = conn.stream.into_split();

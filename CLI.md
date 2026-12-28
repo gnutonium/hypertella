@@ -151,7 +151,7 @@ Edit `config` in `hypertella.json` while stopped. Leave `state` alone and keep i
 | `verifyDownloads` | Verify the complete SHA-256, including any resumed prefix. Enabled by default. |
 | `mode` | `auto` selects the role. Use `leaf` or `ultra` to keep a fixed role. |
 | `blockedKeys` | Public keys to reject. Empty by default. |
-| `monitorIgnoreEvents` | Event names to hide from the monitor, such as `QUERY_RECEIVED`. Scan errors are always shown. Empty by default. |
+| `monitorIgnoreEvents` | Event names to hide from the CLI monitor and desktop Diagnostics log. Use `["SCAN_COMPLETE"]` to hide successful scans. Scan errors are always shown. Empty by default. |
 | `maxUltrapeerConnections` | 3 for a leaf, 40 for an ultrapeer. |
 | `maxLeafConnections` | 100 leaf slots on an ultrapeer. |
 | `rescanSharesSec` | 30 seconds between automatic scans. |

@@ -60,6 +60,26 @@ fn ordinary_thread_can_poll_and_reopen() -> Result<()> {
 }
 
 #[tokio::test]
+async fn failed_browse_keeps_the_error_with_the_search() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let profile = Profile::configure(
+        &tmp.path().join("settings.json"),
+        Config {
+            bootstrap: Some(vec![]),
+            connect_timeout_ms: 100,
+            ..Config::default()
+        },
+    )?;
+    let client = Client::start(profile)?;
+    let error = client.browse([7; 32]).await.unwrap_err();
+    let searches = client.searches().await?;
+    assert_eq!(searches[0].status, "failed");
+    assert_eq!(searches[0].error, Some(format!("{error:#}")));
+    assert_eq!(searches[0].queries_sent, None);
+    client.shutdown()
+}
+
+#[tokio::test]
 async fn two_clients_search_browse_and_download() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(20), async {
         use peeroxide_dht::hyperdht::{HyperDhtConfig, spawn};
@@ -95,12 +115,22 @@ async fn two_clients_search_browse_and_download() -> Result<()> {
         assert!(player.resolve("p0").await.is_err());
         let q = player.search("trumpet").await?;
         while !matches!(player.event().await?, Event::Results { search, .. } if search == q) {}
+        assert!(
+            player.searches().await?[0]
+                .queries_sent
+                .is_some_and(|n| n > 0)
+        );
         let hits = player.results(q).await?;
         assert_eq!(hits.len(), 1);
         let listing = player.browse(source.public_key());
         assert_eq!(player.status().await?.ultrapeers, 1);
         let browse = listing.await?;
+        let searches = player.searches().await?;
+        let listing = searches.iter().find(|s| s.number == browse).unwrap();
+        assert_eq!(listing.queries_sent, None);
+        assert!(listing.error.is_none());
         assert_eq!(player.results(browse).await?[0].offer, hits[0].offer);
+        assert!(source.uploads().await?.is_empty(), "browse isn't an upload");
         let job = player.download(hits[0].result_no, None).await?;
         player.clear_search(q).await?;
         assert!(player.results(q).await.is_err());
@@ -114,6 +144,22 @@ async fn two_clients_search_browse_and_download() -> Result<()> {
         }
         let done = player.job(&job).await?;
         assert_eq!(fs::read(&done.dest_path)?, bytes);
+        let uploads = source.uploads().await?;
+        assert_eq!(uploads.len(), 1);
+        let sent = &uploads[0];
+        assert_eq!(sent.peer, player.public_key());
+        assert_eq!(sent.file_name, "trumpet.mp3");
+        assert!(matches!(
+            sent.state,
+            hypertella::UploadState::Sent | hypertella::UploadState::Acknowledged
+        ));
+        assert_eq!(
+            (sent.offset, sent.sent, sent.requested),
+            (0, 200_000, 200_000)
+        );
+        assert!(sent.finished.is_some());
+        assert_eq!(source.status().await?.uploads_started, 1);
+        assert!(player.uploads().await?.is_empty());
         player.remove(job).await?;
         assert!(done.dest_path.exists());
         assert!(player.downloads().await?.is_empty());
@@ -196,6 +242,11 @@ async fn later_source_resumes_a_partial_and_aliases_allow_independent_copies() -
         assert_eq!(complete.sources.len(), 2);
         assert_eq!(complete.sources[1].attempts, 1);
         assert_eq!(fs::read(&dest)?, bytes);
+        assert!(first.uploads().await?.is_empty(), "missing share wasn't sent");
+        let ranges = second.uploads().await?;
+        assert_eq!(ranges.len(), 1);
+        let range = &ranges[0];
+        assert_eq!((range.offset, range.sent, range.requested), (12_000, 188_000, 188_000));
         let mut copies = vec![];
         for h in &g.offers {
             let copy = player.download_copy(h.result_no).await?;

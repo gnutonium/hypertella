@@ -20,6 +20,8 @@ pub struct Status {
     pub leaves: usize,
     pub shares: usize,
     pub downloads: usize,
+    pub active_uploads: usize,
+    pub uploads_started: u64,
     pub scan_progress: Option<String>,
     pub route_occupancy: usize,
     pub stats: Stats,
@@ -36,6 +38,8 @@ pub struct SearchInfo {
     pub number: u64,
     pub text: String,
     pub status: &'static str,
+    pub queries_sent: Option<usize>,
+    pub error: Option<String>,
     /// Number of distinct (SHA-256, size) pairs.
     pub results: usize,
     /// Individual offers, including alternate names and peers.
@@ -176,6 +180,7 @@ impl Client {
         self.call(|n| {
             let r = &n.router;
             let ultrapeers = r.peers.values().filter(|p| p.ultra).count();
+            let (active_uploads, uploads_started) = n.uploads.counts();
             Ok(Status {
                 public_key: r.local,
                 ultra: r.ultra,
@@ -183,6 +188,8 @@ impl Client {
                 leaves: r.peers.len() - ultrapeers,
                 shares: r.catalog.files.len(),
                 downloads: n.queue.store.jobs.len(),
+                active_uploads,
+                uploads_started,
                 scan_progress: n.scan_progress(),
                 route_occupancy: r.aggregate.occupancy(),
                 stats: r.stats,
@@ -258,6 +265,8 @@ impl Client {
                     number: s.number,
                     text: s.text.clone(),
                     status: s.status,
+                    queries_sent: s.queries_sent,
+                    error: s.error.clone(),
                     results: s.file_count(),
                     offers: s.hits.len(),
                 })
@@ -338,6 +347,9 @@ impl Client {
             n.queue
                 .enqueue_with_sources(&n.profile, result, destination.as_deref(), copy, known)
         })
+    }
+    pub fn uploads(&self) -> Request<Vec<crate::Upload>> {
+        self.call(|n| Ok(n.uploads.snapshot()))
     }
     pub fn downloads(&self) -> Request<Vec<Job>> {
         self.call(|n| Ok(n.queue.store.jobs.clone()))

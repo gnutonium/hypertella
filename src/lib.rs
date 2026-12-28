@@ -16,6 +16,7 @@ pub mod routing;
 mod session;
 pub mod transfer;
 pub mod transport;
+mod uploads;
 pub mod wire;
 
 pub use anyhow::Result;
@@ -25,4 +26,5 @@ pub use downloads::{Hit, Job};
 pub use events::Event;
 pub use results::ResultGroup;
 pub use transport::Key;
+pub use uploads::{Upload, UploadState};
 pub use wire::Offer;

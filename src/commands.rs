@@ -112,16 +112,12 @@ fn selections(args: &[String]) -> (String, &[String]) {
 }
 impl Shell {
     pub fn report(&self, ignored: &[String], event: Event) {
-        if matches!(event, Event::ScanError(_)) {
-            println!("{event}");
-            return;
-        }
         let enabled = match self.monitor.as_str() {
             "on" | "all" => true,
             "downloads" => matches!(event, Event::Download { .. }),
             _ => false,
         };
-        if enabled && !ignored.iter().any(|name| name == event.name()) {
+        if crate::monitor_visible(&event, ignored, enabled) {
             println!("{event}");
         }
     }

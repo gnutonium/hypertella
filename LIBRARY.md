@@ -79,4 +79,6 @@ Read notifications with `client.try_event()?` until it returns `None` or you rea
 
 `SearchInfo.results` counts distinct SHA-256 and size pairs, while `SearchInfo.offers` counts individual hits. Use `client.sources(hit.result_no)` to list peer and name combinations across all open searches and browses. Each offer keeps its own result number. To save separate files, call `client.download_copy(hit.result_no)` for each desired name. Default downloads of the same file share an unfinished job. Each job can resume from additional peers learned later.
 
+Use `client.uploads()` for active uploads and the last 100 finished GET requests in this session. Each row identifies the requesting peer, the local file, the requested range and the bytes written to the stream. `UploadState::Acknowledged` indicates transport receipt. Neither this nor `UploadState::Sent` confirms remote verification. `client.status()` includes `active_uploads` and the session counter `uploads_started`.
+
 For local files, `client.shares()` returns a read-only snapshot of the catalog. Refresh it after `Event::ScanComplete` and release old snapshots to free their memory.

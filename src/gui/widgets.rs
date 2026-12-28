@@ -86,8 +86,8 @@ pub fn field(ui: &mut Ui, value: &mut String, hint: &str, reserve: f32) -> bool 
     );
     r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
 }
-pub fn tab_button(ui: &mut Ui, label: &str, active: bool) -> bool {
-    let (r, response) = ui.allocate_exact_size(vec2(112., 32.), Sense::click());
+pub fn tab_button(ui: &mut Ui, label: &str, active: bool, width: f32) -> bool {
+    let (r, response) = ui.allocate_exact_size(vec2(width, 32.), Sense::click());
     let color = if active {
         WHITE
     } else if response.hovered() {
