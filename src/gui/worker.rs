@@ -1,0 +1,568 @@
+//! All blocking client requests, profile IO and catalog filtering stay off the UI thread.
+use super::Tab;
+use anyhow::{Context, Result, bail, ensure};
+use hypertella::{Client, Config, Event, Mode, Profile, Request, Status, wire::urn};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    time::{Duration, Instant},
+};
+
+#[derive(Default, Clone, PartialEq)]
+pub struct Settings {
+    pub folder: String,
+    pub mode: Mode,
+    pub json: String,
+}
+
+impl Settings {
+    fn config(self) -> Result<Config> {
+        let mut value: serde_json::Value = serde_json::from_str(&self.json)?;
+        let fields = value
+            .as_object_mut()
+            .context("Expected a settings object")?;
+        ensure!(
+            !fields.contains_key("mode") && !fields.contains_key("downloadsDir"),
+            "Use the role and shared folder controls above"
+        );
+        fields.insert("mode".into(), serde_json::to_value(self.mode)?);
+        fields.insert("downloadsDir".into(), self.folder.into());
+        let cfg: Config = serde_json::from_value(value.clone())?;
+        let normalized = serde_json::to_value(&cfg)?;
+        for k in value.as_object().unwrap().keys() {
+            ensure!(
+                normalized.get(k).is_some()
+                    || matches!(k.as_str(), "bootstrap" | "maxUltrapeerConnections"),
+                "Unknown setting: {k}"
+            );
+        }
+        Ok(cfg)
+    }
+}
+
+#[derive(Default)]
+pub struct Info {
+    pub path: PathBuf,
+    pub shared: PathBuf,
+    pub partial: PathBuf,
+    pub settings: Settings,
+    pub custom: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum PeerOp {
+    Connect,
+    Browse,
+    Block,
+    Unblock,
+    Resolve,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum JobOp {
+    Pause,
+    Resume,
+    Remove,
+    Details,
+}
+
+pub enum Action {
+    Load(PathBuf),
+    Apply(Settings),
+    Start(PathBuf),
+    Stop,
+    Save,
+    Refresh,
+    Tab(Tab),
+    Search(String),
+    Clear(u64),
+    Select(u64),
+    Result(u64),
+    Download(u64, Option<PathBuf>),
+    Peer(PeerOp, String),
+    Job(JobOp, String),
+    Rescan,
+    Filter(String, usize),
+}
+
+pub type Row = Vec<String>;
+pub enum Update {
+    Profile(Info),
+    Online(String),
+    Offline,
+    Ready,
+    Status(Status),
+    Notice(String),
+    Error(String),
+    Log(Vec<String>),
+    Details(String, String),
+    Selected(Option<u64>),
+    Queries(Vec<Row>),
+    Results(Vec<Row>),
+    Jobs(Vec<Row>),
+    Queued(String),
+    Peers(Vec<Row>, Vec<Row>),
+    Resolved(String),
+    Shares(Vec<Row>, usize, usize),
+}
+
+pub const PAGE_SIZE: usize = 200;
+macro_rules! row {
+    ($($field:expr),* $(,)?) => { vec![$(($field).to_string()),*] }
+}
+
+struct Worker {
+    tx: SyncSender<Update>,
+    path: PathBuf,
+    client: Option<Client>,
+    browsing: Vec<Request<u64>>,
+    tab: Tab,
+    query: Option<u64>,
+    page: usize,
+    filter: String,
+    shares_dirty: bool,
+    last_results: Option<(u64, usize)>,
+}
+
+pub fn role(ultra: bool) -> &'static str {
+    if ultra { "Ultrapeer" } else { "Leaf" }
+}
+
+fn size(n: u64) -> String {
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut value = n as f64 / 1024.;
+    for unit in ["KiB", "MiB", "GiB", "TiB"] {
+        if value < 1024. || unit == "TiB" {
+            return format!("{value:.1} {unit}");
+        }
+        value /= 1024.;
+    }
+    unreachable!()
+}
+
+pub fn run(path: PathBuf, rx: Receiver<Action>, tx: SyncSender<Update>) -> Result<()> {
+    let mut app = Worker {
+        tx,
+        path,
+        client: None,
+        browsing: vec![],
+        tab: Tab::Search,
+        query: None,
+        page: 0,
+        filter: String::new(),
+        shares_dirty: true,
+        last_results: None,
+    };
+    if let Err(e) = app.load(&app.path.clone()) {
+        app.error(e);
+    }
+    let mut next = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(action) => {
+                let lifecycle = action.lifecycle();
+                if let Err(e) = app.action(action) {
+                    app.error(e);
+                }
+                if lifecycle {
+                    app.send(Update::Ready);
+                }
+                next = Instant::now();
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if app.client.is_none() {
+            continue;
+        }
+        if let Err(e) = app.poll() {
+            app.error(e);
+            if let Err(e) = app.stop() {
+                app.error(e)
+            }
+            continue;
+        }
+        if Instant::now() >= next {
+            next = Instant::now() + Duration::from_secs(1);
+            if let Err(e) = app.snapshot() {
+                app.error(e)
+            }
+        }
+    }
+    if let Some(c) = app.client {
+        c.shutdown()?
+    }
+    Ok(())
+}
+
+impl Action {
+    pub fn lifecycle(&self) -> bool {
+        matches!(
+            self,
+            Self::Start(_) | Self::Stop | Self::Load(_) | Self::Apply(_)
+        )
+    }
+}
+
+impl Worker {
+    fn send(&self, msg: Update) {
+        let _ = self.tx.send(msg);
+    }
+    fn error(&self, e: anyhow::Error) {
+        self.send(Update::Error(format!("{e:#}")));
+    }
+    fn profile(&mut self, p: Profile) -> Result<()> {
+        self.path = p.file.clone();
+        let mut value = serde_json::to_value(p.cfg())?;
+        let fields = value.as_object_mut().context("Expected an object")?;
+        fields.remove("mode");
+        fields.remove("downloadsDir");
+        let settings = Settings {
+            json: serde_json::to_string_pretty(&value)?,
+            folder: p.cfg().downloads_dir.display().to_string(),
+            mode: p.cfg().mode,
+        };
+        self.send(Update::Profile(Info {
+            settings,
+            custom: p.cfg().bootstrap.is_some(),
+            path: p.file,
+            shared: p.shared,
+            partial: p.partial,
+        }));
+        Ok(())
+    }
+    fn load(&mut self, path: &Path) -> Result<()> {
+        ensure!(self.client.is_none(), "Stop before switching profiles");
+        self.profile(Profile::load(path)?)
+    }
+    fn stop(&mut self) -> Result<()> {
+        self.browsing.clear();
+        self.query = None;
+        self.last_results = None;
+        self.shares_dirty = true;
+        self.page = 0;
+        self.filter.clear();
+        let stopped = self.client.take().map(Client::shutdown).transpose();
+        self.send(Update::Offline);
+        stopped?;
+        self.load(&self.path.clone())
+    }
+    fn selected(&mut self, query: Option<u64>) {
+        self.query = query;
+        self.tab = Tab::Search;
+        self.last_results = None;
+        self.send(Update::Selected(query));
+    }
+    fn action(&mut self, action: Action) -> Result<()> {
+        use Action::*;
+        let action = match action {
+            Load(path) => return self.load(&path),
+            Apply(settings) => {
+                ensure!(self.client.is_none(), "Stop before editing settings");
+                self.profile(Profile::configure(&self.path, settings.config()?)?)?;
+                self.send(Update::Notice("Settings saved".into()));
+                return Ok(());
+            }
+            Start(shared) => {
+                ensure!(self.client.is_none(), "Already running");
+                let p = Profile::load(&self.path)?;
+                if p.shared != shared {
+                    self.profile(p)?;
+                    bail!("Shared folder changed. Review the path before starting.")
+                }
+                let c = Client::start(p)?;
+                self.send(Update::Online(hex::encode(c.public_key())));
+                self.client = Some(c);
+                return Ok(());
+            }
+            Stop => return self.stop(),
+            Tab(tab) => {
+                self.tab = tab;
+                self.last_results = None;
+                self.shares_dirty = true;
+                return Ok(());
+            }
+            Filter(text, page) => {
+                self.filter = text.to_lowercase();
+                self.page = page;
+                self.shares_dirty = true;
+                return Ok(());
+            }
+            Refresh => {
+                self.shares_dirty = true;
+                self.last_results = None;
+                return Ok(());
+            }
+            other => other,
+        };
+        let c = self.client.as_ref().context("Start the client first")?;
+        match action {
+            Save => {
+                c.save().wait()?;
+                self.send(Update::Notice("Profile and queue saved".into()));
+            }
+            Rescan => {
+                c.rescan().wait()?;
+                self.send(Update::Notice("Scanning shared files".into()));
+            }
+            Search(text) => self.selected(Some(c.search(text.trim()).wait()?)),
+            Select(id) => self.selected(Some(id)),
+            Clear(id) => {
+                c.clear_search(id).wait()?;
+                self.selected(None);
+            }
+            Peer(op, text) => {
+                let key = c.resolve(text.trim()).wait()?;
+                let msg = match op {
+                    PeerOp::Connect => {
+                        c.connect(key).wait()?;
+                        "Peer saved. Waiting for a connection."
+                    }
+                    PeerOp::Block => {
+                        c.block(key).wait()?;
+                        "Peer blocked"
+                    }
+                    PeerOp::Unblock => {
+                        c.unblock(key).wait()?;
+                        "Peer unblocked"
+                    }
+                    PeerOp::Browse => {
+                        self.browsing.push(c.browse(key));
+                        "Requesting file list…"
+                    }
+                    PeerOp::Resolve => {
+                        self.send(Update::Resolved(hex::encode(key)));
+                        "Peer key resolved"
+                    }
+                };
+                self.send(Update::Notice(msg.into()));
+            }
+            Download(id, path) => self.send(Update::Queued(c.download(id, path).wait()?)),
+            Job(op, id) => match op {
+                JobOp::Pause => c.pause(id).wait()?,
+                JobOp::Resume => c.resume(id).wait()?,
+                JobOp::Remove => c.remove(id).wait()?,
+                JobOp::Details => {
+                    let job = c.job(id).wait()?;
+                    self.send(Update::Details(
+                        format!("Download {}", job.id),
+                        serde_json::to_string_pretty(&job)?,
+                    ));
+                }
+            },
+            Result(id) => {
+                let hit = c.result(id).wait()?;
+                self.send(Update::Details(
+                    format!("Result {id}"),
+                    serde_json::to_string_pretty(&hit)?,
+                ));
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<()> {
+        let mut log = Vec::new();
+        for _ in 0..64 {
+            let Some(e) = self.client.as_mut().unwrap().try_event()? else {
+                break;
+            };
+            match &e {
+                Event::ScanComplete { .. } | Event::Lagged(_) => self.shares_dirty = true,
+                Event::ScanError(s) => self.send(Update::Error(s.clone())),
+                Event::ConnectFailed { reason, .. } => {
+                    self.send(Update::Error(format!("Connection failed · {reason}")))
+                }
+                _ => {}
+            }
+            log.push(e.to_string());
+        }
+        if !log.is_empty() {
+            self.send(Update::Log(log));
+        }
+        let mut i = 0;
+        while i < self.browsing.len() {
+            if let Some(reply) = self.browsing[i].try_recv() {
+                drop(self.browsing.swap_remove(i));
+                match reply {
+                    Ok(id) => self.selected(Some(id)),
+                    Err(e) => self.error(e),
+                }
+            } else {
+                i += 1
+            }
+        }
+        Ok(())
+    }
+
+    fn snapshot(&mut self) -> Result<()> {
+        let c = self.client.as_ref().unwrap();
+        let status = c.status().wait()?;
+        let scanning = status.scan_progress.is_some();
+        self.send(Update::Status(status));
+        match self.tab {
+            Tab::Search => {
+                let qs = c.searches().wait()?;
+                self.send(Update::Queries(
+                    qs.iter()
+                        .map(|s| row![s.number, s.text, s.results, s.status])
+                        .collect(),
+                ));
+                if let Some(q) = qs.iter().find(|q| Some(q.number) == self.query) {
+                    if self.last_results != Some((q.number, q.results)) {
+                        let hits = c.results(q.number).wait()?;
+                        self.last_results = Some((q.number, hits.len()));
+                        self.send(Update::Results(
+                            hits.iter()
+                                .map(|h| {
+                                    row![
+                                        h.result_no,
+                                        h.offer.file_name,
+                                        size(h.offer.file_size),
+                                        h.query_hops,
+                                        h.public_key,
+                                        urn(h.offer.sha256)
+                                    ]
+                                })
+                                .collect(),
+                        ));
+                    }
+                } else if self.last_results != Some((0, 0)) {
+                    self.send(Update::Results(vec![]));
+                    self.last_results = Some((0, 0));
+                }
+            }
+            Tab::Downloads => {
+                self.send(Update::Jobs(
+                    c.downloads()
+                        .wait()?
+                        .iter()
+                        .map(|j| {
+                            let pct = if j.file_size > 0 {
+                                100. * j.bytes_completed as f64 / j.file_size as f64
+                            } else if j.status == "complete" {
+                                100.
+                            } else {
+                                0.
+                            };
+                            row![
+                                j.id,
+                                j.file_name,
+                                j.status,
+                                format!("{pct:.1}%"),
+                                size(j.bytes_completed),
+                                size(j.file_size),
+                                j.sources.len(),
+                                j.dest_path.display(),
+                                j.error.as_deref().unwrap_or("")
+                            ]
+                        })
+                        .collect(),
+                ));
+            }
+            Tab::Peers => {
+                let peers = c
+                    .peers()
+                    .wait()?
+                    .iter()
+                    .map(|p| {
+                        row![
+                            format!("p{}", p.id),
+                            role(p.ultra),
+                            if p.outbound { "Out" } else { "In" },
+                            hex::encode(p.key)
+                        ]
+                    })
+                    .collect();
+                let blocked = c
+                    .blocked()
+                    .wait()?
+                    .iter()
+                    .map(|k| row![hex::encode(k)])
+                    .collect();
+                self.send(Update::Peers(peers, blocked));
+            }
+            Tab::Shares if self.shares_dirty || scanning => {
+                let files = c.shares().wait()?;
+                let matched = files.files.iter().filter(|s| {
+                    self.filter.is_empty()
+                        || s.offer.file_name.to_lowercase().contains(&self.filter)
+                });
+                let total = matched.clone().count();
+                self.page = self.page.min(total.saturating_sub(1) / PAGE_SIZE);
+                let start = self.page * PAGE_SIZE;
+                let rows = matched
+                    .skip(start)
+                    .take(PAGE_SIZE)
+                    .enumerate()
+                    .map(|(i, s)| {
+                        row![
+                            start + i + 1,
+                            s.offer.file_name,
+                            size(s.offer.file_size),
+                            urn(s.offer.sha256)
+                        ]
+                    })
+                    .collect();
+                self.send(Update::Shares(rows, self.page, total));
+                self.shares_dirty = false;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn offline_profile_and_single_action_start() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profile.json");
+        let p = Profile::configure(
+            &path,
+            Config {
+                bootstrap: Some(vec![]),
+                ..Config::default()
+            },
+        )?;
+        let seed = p.doc.state.seed.clone();
+        let (tx, commands) = mpsc::sync_channel(8);
+        let (updates, rx) = mpsc::sync_channel(32);
+        let worker = std::thread::spawn(move || run(path, commands, updates));
+        let receive = || rx.recv_timeout(Duration::from_secs(5));
+        let Update::Profile(info) = receive()? else {
+            panic!("expected offline profile")
+        };
+        assert!(!info.settings.json.contains(&seed));
+        assert!(rx.try_recv().is_err());
+        let mut settings = info.settings;
+        settings.mode = Mode::Leaf;
+        settings.folder = "recordings".into();
+        tx.send(Action::Apply(settings)).unwrap();
+        let Update::Profile(changed) = receive()? else {
+            panic!("expected updated profile")
+        };
+        assert!(changed.shared.ends_with("recordings"));
+        assert!(matches!(receive()?, Update::Notice(_)));
+        assert!(matches!(receive()?, Update::Ready));
+        tx.send(Action::Start(info.shared)).unwrap();
+        assert!(matches!(receive()?, Update::Profile(_)));
+        assert!(matches!(receive()?, Update::Error(_)));
+        assert!(matches!(receive()?, Update::Ready));
+        tx.send(Action::Start(changed.shared)).unwrap();
+        assert!(matches!(receive()?, Update::Online(_)));
+        tx.send(Action::Stop).unwrap();
+        while !matches!(receive()?, Update::Offline) {}
+        drop(tx);
+        drop(rx);
+        worker.join().unwrap()?;
+        assert_eq!(Profile::load(&p.file)?.doc.state.seed, seed);
+        Ok(())
+    }
+}

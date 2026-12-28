@@ -1,0 +1,416 @@
+use super::*;
+use worker::{JobOp, PAGE_SIZE, PeerOp};
+
+impl Desktop {
+    pub(super) fn search(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let enter = field(ui, &mut self.state.text, "Filename or SHA-256 URN", 215.);
+            let enabled = self.online() && !self.state.text.trim().is_empty();
+            if primary(ui, "Search", enabled) || (enter && enabled) {
+                let query = std::mem::take(&mut self.state.text);
+                self.send(Action::Search(query));
+            }
+            let query = self.state.queries.number();
+            if button(ui, "Close search", query.is_some())
+                && let Some(id) = query
+            {
+                self.send(Action::Clear(id));
+            }
+        });
+        let height = (ui.available_height() * 0.30).clamp(84., 170.);
+        if self
+            .state
+            .queries
+            .show(
+                ui,
+                "queries",
+                &[
+                    ("ID", 55.),
+                    ("Search or browse", -1.),
+                    ("Results", 94.),
+                    ("State", 130.),
+                ],
+                height,
+                "Searches and peer listings appear here.",
+            )
+            .is_some()
+            && let Some(id) = self.state.queries.number()
+        {
+            self.send(Action::Select(id));
+        }
+        ui.horizontal(|ui| {
+            ui.strong("Results");
+            let id = self.state.results.number();
+            let enabled = id.is_some();
+            if primary(ui, "Download", enabled)
+                && let Some(n) = id
+            {
+                self.send(Action::Download(n, None));
+            }
+            if button(ui, "Save as…", enabled)
+                && let Some(n) = id
+            {
+                let name = &self.state.results.current().unwrap()[1];
+                let mut dlg = FileDialog::new()
+                    .initial_directory(self.info.shared.clone())
+                    .default_file_name(name);
+                dlg.save_file();
+                self.picker = Some((Pick::Save(n), dlg));
+            }
+            if button(ui, "Browse source", enabled) {
+                let key = self.state.results.current().unwrap()[4].clone();
+                self.send(Action::Peer(PeerOp::Browse, key));
+            }
+            if button(ui, "Details", enabled)
+                && let Some(n) = id
+            {
+                self.send(Action::Result(n));
+            }
+            for (label, i) in [("Copy URN", 5), ("Copy key", 4)] {
+                if button(ui, label, enabled) {
+                    ui.ctx()
+                        .copy_text(self.state.results.current().unwrap()[i].clone());
+                }
+            }
+        });
+        if self.state.results.show(
+            ui,
+            "results",
+            &[
+                ("ID", 55.),
+                ("Filename", -2.),
+                ("Size", 110.),
+                ("Hops", 68.),
+                ("Source", -1.),
+            ],
+            ui.available_height(),
+            "Select a search to see matching files.",
+        ) == Some(true)
+            && let Some(n) = self.state.results.number()
+        {
+            self.send(Action::Result(n));
+        }
+    }
+    pub(super) fn downloads(&mut self, ui: &mut Ui) {
+        let mut action = None;
+        ui.horizontal(|ui| {
+            let job = self.state.jobs.current();
+            for (label, op) in [
+                ("Pause", JobOp::Pause),
+                ("Resume", JobOp::Resume),
+                ("Remove", JobOp::Remove),
+                ("Details", JobOp::Details),
+            ] {
+                if button(ui, label, job.is_some()) {
+                    action = Some(op);
+                }
+            }
+            if button(ui, "Copy path", job.is_some())
+                && let Some(j) = job
+            {
+                ui.ctx().copy_text(j[7].clone());
+            }
+        });
+        if self.state.jobs.show(
+            ui,
+            "jobs",
+            &[
+                ("ID", 58.),
+                ("Filename", -1.),
+                ("State", 132.),
+                ("Progress", 90.),
+                ("Received", 103.),
+                ("Size", 100.),
+                ("Sources", 76.),
+            ],
+            ui.available_height() - 34.,
+            "Select a search result and choose Download to start a transfer.",
+        ) == Some(true)
+        {
+            action = Some(JobOp::Details);
+        }
+        if let Some(j) = self.state.jobs.current() {
+            let note = format!("{}   {}", j[7], j[8]);
+            ui.add(Label::new(&note).truncate()).on_hover_text(note);
+            if let Some(op) = action {
+                let a = Action::Job(op, j[0].clone());
+                match op {
+                    JobOp::Remove => {
+                        self.dialog = Some(Dialog::Confirm(
+                            "Remove download?",
+                            format!(
+                                "{}\nUnfinished files will be deleted. Completed files stay on disk.",
+                                j[1]
+                            ),
+                            a,
+                        ))
+                    }
+                    JobOp::Resume if j[2] == "verification_failed" => {
+                        self.dialog = Some(Dialog::Confirm(
+                            "Restart download?",
+                            "This discards the file that failed verification.".into(),
+                            a,
+                        ))
+                    }
+                    _ => self.send(a),
+                }
+            }
+        }
+    }
+    pub(super) fn peers(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let enter = field(ui, &mut self.state.peer, "Public key or peer ID", 467.);
+            let enabled = self.online() && !self.state.peer.trim().is_empty();
+            for (name, op) in [
+                ("Connect", PeerOp::Connect),
+                ("Browse", PeerOp::Browse),
+                ("Resolve", PeerOp::Resolve),
+                ("Block", PeerOp::Block),
+                ("Unblock", PeerOp::Unblock),
+            ] {
+                if button(ui, name, enabled) || (enabled && enter && op == PeerOp::Connect) {
+                    let action = Action::Peer(op, self.state.peer.clone());
+                    if op == PeerOp::Block {
+                        self.dialog = Some(Dialog::Confirm(
+                            "Block this peer?",
+                            self.state.peer.clone(),
+                            action,
+                        ));
+                    } else {
+                        self.send(action);
+                    }
+                }
+            }
+        });
+        if let Some(double) = self.state.peers.show(
+            ui,
+            "connected",
+            &[
+                ("ID", 65.),
+                ("Role", 110.),
+                ("Direction", 94.),
+                ("Public key", -1.),
+            ],
+            ui.available_height() * 0.55,
+            "No peers connected.",
+        ) {
+            self.state.peer = self.state.peers.current().unwrap()[3].clone();
+            self.state.blocked.selected = None;
+            if double {
+                self.send(Action::Peer(PeerOp::Browse, self.state.peer.clone()));
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.strong("Blocked peers");
+            if button(ui, "Copy key", !self.state.peer.is_empty()) {
+                ui.ctx().copy_text(self.state.peer.clone());
+            }
+        });
+        if self
+            .state
+            .blocked
+            .show(
+                ui,
+                "blocked",
+                &[("Public key", -1.)],
+                ui.available_height(),
+                "No blocked peers.",
+            )
+            .is_some()
+        {
+            self.state.peer = self.state.blocked.selected.clone().unwrap();
+            self.state.peers.selected = None;
+        }
+    }
+    pub(super) fn shares(&mut self, ui: &mut Ui) {
+        let enabled = self.online();
+        ui.horizontal(|ui| {
+            let enter = field(ui, &mut self.state.filter, "Filter by filename", 365.);
+            if button(ui, "Filter", enabled) || (enter && enabled) {
+                self.filter(0);
+            }
+            if button(ui, "Reset", enabled) {
+                self.state.filter.clear();
+                self.filter(0);
+            }
+            if button(ui, "Rescan", enabled) {
+                self.send(Action::Rescan);
+            }
+            if button(ui, "Copy URN", self.state.shares.current().is_some()) {
+                ui.ctx()
+                    .copy_text(self.state.shares.current().unwrap()[3].clone());
+            }
+        });
+        self.state.shares.show(
+            ui,
+            "files",
+            &[
+                ("#", 65.),
+                ("Filename", -2.),
+                ("Size", 110.),
+                ("SHA-256 URN", -3.),
+            ],
+            ui.available_height() - 42.,
+            if enabled {
+                "No matching files."
+            } else {
+                "Start to index your shared folder."
+            },
+        );
+        ui.horizontal(|ui| {
+            let page = self.state.page;
+            let pages = self.state.total.div_ceil(PAGE_SIZE).max(1);
+            if button(ui, "Previous", page > 0) {
+                self.filter(page - 1);
+            }
+            if button(ui, "Next", page + 1 < pages) {
+                self.filter(page + 1);
+            }
+            ui.label(format!(
+                "Page {} of {}    ·    {} files",
+                page + 1,
+                pages,
+                self.state.total
+            ));
+            if ui.button("Copy folder path").clicked() {
+                ui.ctx().copy_text(self.info.shared.display().to_string());
+            }
+        });
+    }
+    fn filter(&mut self, page: usize) {
+        self.state.shares.selected = None;
+        self.send(Action::Filter(self.state.filter.clone(), page));
+    }
+
+    pub(super) fn diagnostics(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Public key");
+            if self.online() {
+                ui.monospace(&self.state.key);
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(self.state.key.clone());
+                }
+            } else {
+                ui.label("Start to view your key and routing activity.");
+            }
+        });
+        if let Some(s) = &self.state.status {
+            ui.columns(5, |cols| {
+                for (ui, (name, n)) in cols.iter_mut().zip([
+                    ("Route occupancy", format!("{}%", s.route_occupancy)),
+                    ("Queries sent", s.stats.sent.to_string()),
+                    ("Filtered", s.stats.filtered.to_string()),
+                    ("Dropped", s.stats.dropped.to_string()),
+                    ("Duplicates", s.stats.duplicates.to_string()),
+                ]) {
+                    ui.colored_label(MUTED, name);
+                    ui.heading(n);
+                }
+            });
+            ui.label(format!(
+                "{} ultrapeers    ·    {} leaves    ·    {} downloads",
+                s.ultrapeers, s.leaves, s.downloads
+            ));
+        }
+        ui.horizontal(|ui| {
+            ui.strong("Event log");
+            if ui.button("Copy log").clicked() {
+                ui.ctx()
+                    .copy_text(self.state.log.make_contiguous().join("\n"));
+            }
+            if ui.button("Clear").clicked() {
+                self.state.log.clear();
+            }
+            ui.checkbox(&mut self.follow, "Follow events");
+        });
+        Frame::new()
+            .fill(Color32::from_rgb(26, 46, 60))
+            .inner_margin(10)
+            .corner_radius(3)
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ScrollArea::vertical()
+                    .stick_to_bottom(self.follow)
+                    .show(ui, |ui| {
+                        for line in &self.state.log {
+                            ui.label(
+                                RichText::new(line)
+                                    .monospace()
+                                    .color(Color32::from_rgb(222, 239, 242)),
+                            );
+                        }
+                    });
+            });
+    }
+
+    pub(super) fn profile(&mut self, ui: &mut Ui) {
+        let loaded = !self.info.path.as_os_str().is_empty();
+        let offline = !self.online();
+        ui.horizontal(|ui| {
+            ui.strong("Profile");
+            if button(ui, "Open…", offline && !self.dirty()) {
+                let mut dlg = FileDialog::new();
+                dlg.pick_file();
+                self.picker = Some((Pick::Profile, dlg));
+            }
+            if button(ui, "New…", offline && !self.dirty()) {
+                let mut dlg = FileDialog::new();
+                dlg.pick_directory();
+                self.picker = Some((Pick::New, dlg));
+            }
+            ui.add(Label::new(self.info.path.display().to_string()).truncate());
+        });
+        ui.add(
+            Label::new(format!(
+                "{}    ·    Incomplete files in {}",
+                if self.info.custom {
+                    "Custom bootstrap"
+                } else {
+                    "Public HyperDHT"
+                },
+                self.info.partial.display()
+            ))
+            .truncate(),
+        );
+        ui.add_enabled_ui(offline && loaded, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Shared folder");
+                field(ui, &mut self.settings.folder, "downloads", 305.);
+                if ui.button("Choose…").clicked() {
+                    let mut dlg = FileDialog::new().initial_directory(self.info.shared.clone());
+                    dlg.pick_directory();
+                    self.picker = Some((Pick::Folder, dlg));
+                }
+                ui.strong("Role");
+                ComboBox::from_id_salt("role")
+                    .selected_text(format!("{:?}", self.settings.mode))
+                    .show_ui(ui, |ui| {
+                        use hypertella::Mode::*;
+                        for mode in [Auto, Leaf, Ultra] {
+                            ui.selectable_value(&mut self.settings.mode, mode, format!("{mode:?}"));
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.strong("Advanced JSON");
+                if primary(ui, "Save settings", self.dirty()) {
+                    self.send(Action::Apply(self.settings.clone()));
+                }
+                if button(ui, "Revert", self.dirty()) {
+                    self.settings = self.info.settings.clone();
+                    self.note("Changes discarded", false);
+                }
+                if !offline {
+                    ui.label("Stop the client before editing.");
+                }
+            });
+            ScrollArea::vertical().show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut self.settings.json)
+                        .code_editor()
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        });
+    }
+}

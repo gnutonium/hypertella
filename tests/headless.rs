@@ -117,6 +117,14 @@ async fn two_clients_search_browse_and_download() -> Result<()> {
         player.remove(job).await?;
         assert!(done.dest_path.exists());
         assert!(player.downloads().await?.is_empty());
+        let identity = player.public_key();
+        player.shutdown()?;
+        while !matches!(source.event().await?, Event::PeerDropped { .. }) {}
+        let mut player = Client::open(tmp.path().join("player/settings.json"))?;
+        assert_eq!(player.public_key(), identity);
+        while !matches!(player.event().await?, Event::PeerConnected { .. }) {}
+        let query = player.search("trumpet").await?;
+        while !matches!(player.event().await?, Event::Results { search, .. } if search == query) {}
         player.shutdown()?;
         source.shutdown()?;
         root.destroy().await?;

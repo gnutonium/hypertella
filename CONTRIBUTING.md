@@ -10,15 +10,19 @@ cargo test --locked --no-default-features --test headless
 cargo build --release --locked
 ```
 
-On systems with Bash, `bash scripts/verify-steps.sh` runs the checks and a CLI smoke test. The [build workflow](.github/workflows/build.yml) runs on Windows, Linux and macOS for x86-64 and ARM64. Each job runs tests, checks the release executable’s version and prepares a standalone executable on Windows and Linux or a tar.gz archive with the command guide and license on macOS. The final job collects all six downloads and a verified `SHA256SUMS` file in the `hypertella-release` artifact.
+On systems with Bash, `bash scripts/verify-steps.sh` runs the checks and a CLI smoke test. The [build workflow](.github/workflows/build.yml) runs on Windows, Linux and macOS for x86-64 and ARM64. Each job runs tests, checks the release executable’s version and prepares a standalone executable on Windows and Linux or a tar.gz archive with the command guide and license on macOS. The final job collects all six downloads and a verified `SHA256SUMS` file in the `hypertella-release` artifact. For a release, include notes in `docs/releases/<version>.md`. Pushing a matching `v<version>` tag publishes the verified files to GitHub Releases after all six builds pass.
 
 To install locally with Cargo, run `cargo install --locked --path .`. After a local release build, the executable is `target/release/hypertella` or `target\release\hypertella.exe` on Windows.
 
 The integration tests start a private HyperDHT on loopback UDP, create temporary profiles, and exchange real messages. They need local sockets. Run `cargo test --locked --test network -- --nocapture` to see which peers handle a search. For manual testing, use separate profiles and share only disposable files.
 
-## Library and CLI
+## Desktop, terminal and library
 
-The default `cli` feature builds the interactive client, startup scripts and plain text monitor. Use `cargo build --release --locked --no-default-features --lib` for the [headless Rust library](LIBRARY.md). Run `cargo test --locked --no-default-features` to exercise the library independently. The [headless integration tests](tests/headless.rs) cover both polling on a regular thread and async control of two live clients.
+The default `gui` feature includes the desktop and terminal in one executable. Run `cargo run -- --cli` to skip window initialization. For a terminal-only source build, use `cargo build --release --locked --no-default-features --features cli`. The container uses this configuration.
+
+The desktop embeds egui and uses the system graphics driver. Linux release targets use glibc so the desktop can load X11 or Wayland at runtime. Use a temporary profile and private bootstrap for desktop tests. Check that Start, Stop, search, transfers and closing the window work. On X11, test hiding and restoring with a tray present.
+
+Use `cargo build --release --locked --no-default-features --lib` for the [headless Rust library](LIBRARY.md). Run `cargo test --locked --no-default-features` to exercise the library independently. The [headless integration tests](tests/headless.rs) cover both polling on a regular thread and async control of two live clients.
 
 ## Offline search model
 
@@ -46,6 +50,7 @@ The [router tests](src/routing.rs) also check the 336-frame limit with a tree in
 
 ## Reading order
 
+- [gui](src/gui) contains the desktop window, panels, table widgets and X11 tray. Its [worker](src/gui/worker.rs) processes client requests off the display thread.
 - [main.rs](src/main.rs), [commands.rs](src/commands.rs) and [terminal.rs](src/terminal.rs) handle startup, scripting, the prompt and status panel.
 - [client.rs](src/client.rs) owns the worker and the public request API. [events.rs](src/events.rs) defines notifications for the CLI and embedded applications.
 - [node.rs](src/node.rs) owns connections, discovery and scheduling. [overlay.rs](src/overlay.rs) handles role policy. [transport.rs](src/transport.rs) handles HyperDHT and [session.rs](src/session.rs) separates direct transfers from search traffic.

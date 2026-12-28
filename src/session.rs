@@ -176,6 +176,7 @@ impl Session {
             while let Some(data) = outgoing.recv().await {
                 timeout(wait, writer.write(&data)).await??
             }
+            timeout(wait, writer.shutdown()).await??;
             Ok(())
         };
         tokio::select! {

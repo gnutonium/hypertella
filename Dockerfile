@@ -2,7 +2,7 @@ FROM rust:1-bookworm AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock LIBRARY.md hypertella.json.example ./
 COPY src ./src
-RUN cargo build --locked --release
+RUN cargo build --locked --release --no-default-features --features cli
 
 FROM debian:bookworm-slim
 COPY --from=builder /build/target/release/hypertella /usr/local/bin/

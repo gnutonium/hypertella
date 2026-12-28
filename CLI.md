@@ -4,7 +4,7 @@
 
 ## Start Hypertella
 
-The examples use `hypertella` as the executable name. Substitute the path to your download, such as `./hypertella-linux-x64`. Run it in the directory where you want to keep your profile. Use `init` to create a config without connecting, `status` for the download monitor, or `run` for the interactive client. Add `--config path/to/hypertella.json` to select a profile. Use `--help` for startup options.
+The examples use `hypertella` as the executable name. Substitute the path to your download, such as `./hypertella-linux-x64`. Use `hypertella --cli` in the directory where you want to keep your profile. This connects immediately. Without arguments Hypertella opens the desktop on graphical systems. On Linux without a display it starts the terminal. Use `init` to create a config without connecting, `status` for the download monitor, or `run` as an alias for `--cli`. These commands and `--exec` bypass the desktop. Add `--config path/to/hypertella.json` to select a profile. Use `--help` for startup options.
 
 **Hypertella shares the downloads folder by default.** Check its contents before connecting.
 
@@ -133,7 +133,7 @@ The prompt’s `status` shows the percentage of routing bits in use and counts o
 
 ## Configuration
 
-Edit `config` in `hypertella.json` while stopped. Leave `state` alone and keep it private. The identity seed determines your key. Use a different config and data directory for each instance. For example, start two clients with `hypertella --config alice/hypertella.json` and `hypertella --config bob/hypertella.json`.
+Edit `config` in `hypertella.json` while stopped. Leave `state` alone and keep it private. The identity seed determines your key. Use a different config and data directory for each instance. For example, start two clients with `hypertella --cli --config alice/hypertella.json` and `hypertella --cli --config bob/hypertella.json`.
 
 | Setting | Default and meaning |
 | --- | --- |

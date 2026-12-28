@@ -1,4 +1,6 @@
 mod commands;
+#[cfg(feature = "gui")]
+mod gui;
 mod terminal;
 use anyhow::{Context, Result, bail, ensure};
 use commands::Shell;
@@ -12,20 +14,21 @@ use std::{
 use tokio::sync::mpsc;
 const USAGE: &str = "Hypertella  •  Search and share files over HyperDHT
 
-  hypertella [run]   Start the interactive client
+  hypertella         Open the desktop client when available
+  hypertella --cli   Start the terminal client (also: hypertella run)
   hypertella init    Create a config and directories without connecting
   hypertella status  Watch downloads in a second terminal
 
-  --config <file>    Use this profile (default hypertella.json)
+  --config <file>    Choose a profile (terminal default: hypertella.json)
   --exec <command>   Run a startup command. Repeat for each command.
   -v, --version      Print the version
   -h, --help         Show this guide
 
 Everything in downloads is shared by default, including completed files.";
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let mut file = PathBuf::from("hypertella.json");
+    let mut file = None;
+    let mut cli = false;
     let mut scripts = VecDeque::new();
     let mut mode = None;
     while let Some(arg) = args.next() {
@@ -39,7 +42,8 @@ async fn main() -> Result<()> {
                 println!("{USAGE}");
                 return Ok(());
             }
-            "--config" => file = args.next().context("expected config path")?.into(),
+            "--cli" => cli = true,
+            "--config" => file = Some(PathBuf::from(args.next().context("expected config path")?)),
             "--exec" => scripts.push_back(
                 args.next()
                     .context("missing command")?
@@ -50,6 +54,26 @@ async fn main() -> Result<()> {
             _ => bail!("unknown argument {a}, see --help"),
         }
     }
+    let terminal = cli || mode.is_some() || !scripts.is_empty();
+    #[cfg(feature = "gui")]
+    if !terminal && gui::desktop_available() {
+        return gui::launch(file);
+    }
+    #[cfg(not(feature = "gui"))]
+    let _ = terminal;
+    terminal_main(
+        file.unwrap_or_else(|| "hypertella.json".into()),
+        mode,
+        scripts,
+    )
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn terminal_main(
+    file: PathBuf,
+    mode: Option<String>,
+    scripts: VecDeque<String>,
+) -> Result<()> {
     let mode = mode.as_deref().unwrap_or("run");
     ensure!(mode == "run" || scripts.is_empty(), "--exec requires run");
     if mode == "status" {

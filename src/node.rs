@@ -564,6 +564,18 @@ impl Node {
             scan.cancel().await;
         }
         self.incoming.close();
+        // Drop all search senders together so the writers can send FIN before
+        // the transport stops. A slow peer must not hold up shutdown.
+        let peers = std::mem::take(&mut self.router.peers);
+        let ids: Vec<_> = peers.into_keys().collect();
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            for id in ids {
+                if let Some(link) = self.links.get_mut(&id) {
+                    let _ = (&mut link.task).await;
+                }
+            }
+        })
+        .await;
         self.links.clear();
         if let Some(t) = self.discovery.take() {
             t.abort()

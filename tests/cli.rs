@@ -71,3 +71,39 @@ fn init_run_status() {
     assert!(run(&["status"]).contains("0 downloads"));
     assert_eq!(fs::read(path).unwrap(), before);
 }
+
+#[test]
+fn terminal_modes_ignore_desktop_environment() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("terminal.json");
+    let mut doc = Document::default();
+    doc.config.bootstrap = Some(vec![]);
+    save_json(&profile, &doc).unwrap();
+
+    for args in [vec!["--cli"], vec!["--exec", "status", "--exec", "quit"]] {
+        let interactive = args == ["--cli"];
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hypertella"))
+            .args(args)
+            .arg("--config")
+            .arg(&profile)
+            .env("DISPLAY", "invalid")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if interactive {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"status\nquit\n")
+                .unwrap();
+        }
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("route occupancy"));
+    }
+}
