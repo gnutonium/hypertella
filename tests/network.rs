@@ -81,7 +81,7 @@ async fn routed_transfer(require_push: bool) {
         let mut cfg = HyperDhtConfig::default();
         cfg.dht.host = "127.0.0.1".into();
         cfg.dht.firewalled = false;
-        let (_, root, _) = spawn(&rt, cfg).await.unwrap();
+        let (_, root, stalled) = spawn(&rt, cfg).await.unwrap();
         let bs = format!("127.0.0.1:{}", root.local_port().await.unwrap());
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -168,9 +168,9 @@ async fn routed_transfer(require_push: bool) {
         assert_eq!(seeker.router.stats.sent, 2);
         let target = peeroxide_dht::crypto::hash(&source);
         if require_push {
-            // Keep the source's record, but fail dials to it immediately.
-            // The request must follow the HIT through both ultrapeers.
-            root.router().lock().unwrap().delete(&target);
+            // Hold source handshakes at the only DHT forwarder. A source
+            // announcement cannot overwrite a registered local listener.
+            root.register_server(&target);
         }
         let hash = hit.offer.sha256;
         let partial = dir.join("partial.bin");
@@ -224,7 +224,7 @@ async fn routed_transfer(require_push: bool) {
         }
         assert_eq!(nodes[2].queue.store.jobs[1].status, "verification_failed");
         if require_push {
-            assert!(root.router().lock().unwrap().get(&target).is_none());
+            assert!(stalled.len() >= 3, "expected browse and both GET dials");
         }
         for n in &mut nodes {
             n.stop().await.unwrap()
