@@ -5,7 +5,7 @@ use crate::{
     downloads::Queue,
     overlay::{Election, capacity},
     routing::{Capacity, Peer, Router},
-    session::{Event as SessionEvent, Session},
+    session::{Event as SessionEvent, Session, Start},
     transfer,
     transport::{Candidates, Connection, Key, Relays, Transport},
 };
@@ -22,6 +22,7 @@ struct Link {
     outbound: bool,
     task: JoinHandle<()>,
     ultra: bool,
+    callback: bool,
 }
 impl Drop for Link {
     fn drop(&mut self) {
@@ -34,6 +35,7 @@ pub struct Node {
     pub queue: Queue,
     pub(crate) uploads: crate::uploads::Uploads,
     net: Transport,
+    pushes: crate::transport::push::Pushes,
     links: HashMap<u64, Link>,
     next: u64,
     incoming: mpsc::Receiver<Connection>,
@@ -60,7 +62,7 @@ impl Node {
             profile.data.join(crate::config::INDEX_FILE),
             true,
         );
-        let (net, incoming) = Transport::start(
+        let (mut net, incoming) = Transport::start(
             key(&profile.doc.state.seed)?,
             cfg.bootstrap.clone(),
             cfg.max_connections + 32,
@@ -83,6 +85,7 @@ impl Node {
             router,
             queue,
             uploads: Default::default(),
+            pushes: net.enable_push(),
             net,
             links: HashMap::new(),
             next: 1,
@@ -170,9 +173,9 @@ impl Node {
         {
             return;
         }
-        self.attach(k, None, relays)
+        self.attach(k, Start::Dial(relays))
     }
-    fn attach(&mut self, k: Key, incoming: Option<Connection>, relays: Relays) {
+    fn attach(&mut self, k: Key, start: Start) {
         let cfg = self.profile.cfg();
         if !self.allowed(k) || self.links.len() >= cfg.max_connections + 32 {
             return;
@@ -180,7 +183,6 @@ impl Node {
         let id = self.next;
         self.next += 1;
         let session = Session {
-            relays,
             id,
             local: self.net.key(),
             ultra: self.router.ultra,
@@ -195,10 +197,11 @@ impl Node {
             id,
             Link {
                 key: k,
-                outbound: incoming.is_none(),
+                outbound: matches!(start, Start::Dial(_)),
                 ultra: self.router.ultra,
+                callback: matches!(start, Start::Callback(_)),
                 task: tokio::spawn(session.run(
-                    incoming,
+                    start,
                     self.net.clone(),
                     k,
                     self.router.catalog.clone(),
@@ -301,6 +304,10 @@ impl Node {
                 }
                 Ok(Some(Event::PeerConnected { id, key: k }))
             }
+            SessionEvent::Callback(token, conn) => {
+                self.pushes.deliver(k, token, *conn);
+                Ok(None)
+            }
             SessionEvent::Closed(error) => {
                 let ready = self.router.peers.contains_key(&id);
                 let outbound = link.outbound;
@@ -328,6 +335,14 @@ impl Node {
                 }
                 Ok(None)
             }
+            SessionEvent::Packet(bytes) if bytes.first() == Some(&crate::wire::PUSH) => {
+                if let Some((requester, token)) = self.router.receive_push(id, &bytes)?
+                    && self.links.values().filter(|l| l.callback).count() < 8
+                {
+                    self.attach(requester, Start::Callback(token));
+                }
+                Ok(None)
+            }
             SessionEvent::Packet(bytes) => {
                 let event = self.router.receive(id, &bytes)?;
                 if let Some(Event::Results { search, added, .. }) = &event {
@@ -345,8 +360,9 @@ impl Node {
     }
     fn sessions(&mut self) -> Vec<Event> {
         let mut messages = vec![];
+        self.pushes.dispatch(&self.net, &self.router);
         while let Ok(c) = self.incoming.try_recv() {
-            self.attach(c.remote_public_key, Some(c), vec![])
+            self.attach(c.remote_public_key, Start::Incoming(Box::new(c)))
         }
         for _ in 0..256 {
             let Ok((id, event)) = self.events.try_recv() else {
@@ -498,6 +514,7 @@ impl Node {
         ensure!(k != self.net.key(), "own key");
         if block {
             self.router.blocked.insert(k);
+            self.pushes.cancel(k);
             self.profile
                 .doc
                 .state

@@ -395,6 +395,81 @@ async fn one_removed_alias_does_not_break_remaining_copy() -> Result<()> {
     .await?
 }
 
+#[tokio::test]
+async fn inbound_leaf_transfers_when_only_the_leaf_can_dial() -> Result<()> {
+    use peeroxide_dht::hyperdht::{HyperDhtConfig, spawn};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let runtime = libudx::UdxRuntime::new()?;
+        let mut cfg = HyperDhtConfig::default();
+        cfg.dht.host = "127.0.0.1".into();
+        cfg.dht.firewalled = false;
+        let (_, root, stalled) = spawn(&runtime, cfg).await?;
+        let local = format!("127.0.0.1:{}", root.local_port().await?);
+        let tmp = tempfile::tempdir()?;
+        let profile = |name: &str, mode| {
+            Profile::configure(
+                &tmp.path().join(name).join("profile.json"),
+                Config {
+                    bootstrap: Some(vec![local.clone()]),
+                    mode,
+                    connect_timeout_ms: 3_000,
+                    download_retry_limit: 1,
+                    ..Default::default()
+                },
+            )
+        };
+        let mut ultra = Client::start(profile("ultra", Mode::Ultra)?)?;
+        let source = profile("leaf", Mode::Leaf)?;
+        let folder = source.shared.clone();
+        let mut leaf = Client::start(source)?;
+        leaf.connect(ultra.public_key()).await?;
+        while !matches!(ultra.event().await?, Event::PeerConnected { .. }) {}
+        while !matches!(leaf.event().await?, Event::PeerConnected { .. }) {}
+        let peer = ultra.peers().await?.remove(0);
+        assert_eq!(peer.key, leaf.public_key());
+        assert!(!peer.outbound && !peer.ultra);
+
+        // Hold new handshakes to the leaf unanswered at the only DHT
+        // forwarder. The search session and leaf-to-ultra dials still work.
+        let target = peeroxide_dht::crypto::hash(&peer.key);
+        root.register_server(&target);
+        let bytes: Vec<_> = (0..307_371).map(|n| (n % 251) as u8).collect();
+        fs::write(folder.join("image.png"), &bytes)?;
+        leaf.rescan().await?;
+        while !matches!(leaf.event().await?, Event::ScanComplete { files: 1 }) {}
+
+        let (inbound, outbound) =
+            tokio::join!(ultra.browse(peer.key), leaf.browse(ultra.public_key()));
+        assert!(leaf.results(outbound?).await?.is_empty());
+        let hit = ultra.results(inbound?).await?.remove(0);
+        assert_eq!(hit.offer.file_name, "image.png");
+        let partial = tmp.path().join("partial.png");
+        fs::write(&partial, &bytes[..1234])?;
+        let first = ultra.download(hit.result_no, Some(partial)).await?;
+        let second = ultra.download_copy(hit.result_no).await?;
+        for id in [first, second] {
+            let job = wait_for_completion(&ultra, &id).await?;
+            assert_eq!(job.sources[0].attempts, 1);
+            assert_eq!(fs::read(job.dest_path)?, bytes);
+        }
+        let mut offsets: Vec<_> = leaf.uploads().await?.iter().map(|u| u.offset).collect();
+        offsets.sort();
+        assert_eq!(offsets, [0, 1234]);
+        assert!(
+            stalled.len() >= 3,
+            "expected stalled browse and both GET dials"
+        );
+        assert_eq!(ultra.peers().await?[0].id, peer.id);
+        ultra.block(peer.key).await?;
+        assert!(ultra.browse(peer.key).await.is_err());
+        ultra.shutdown()?;
+        leaf.shutdown()?;
+        root.destroy().await?;
+        Ok(())
+    })
+    .await?
+}
+
 async fn wait_for_completion(client: &Client, id: &str) -> Result<hypertella::Job> {
     loop {
         let job = client.job(id).await?;

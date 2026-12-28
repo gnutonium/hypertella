@@ -4,7 +4,7 @@ The [node](src/node.rs) uses [HyperDHT](src/transport.rs) for discovery and auth
 
 ## Discovery and roles
 
-Each persistent 32-byte seed identifies a node by a 32-byte public key. Every node announces its listener under the HyperDHT hash of its public key. Only ultrapeers announce on the discovery topic, SHA-256 of the UTF-8 string `hypertella/1/public`.
+Each persistent 32-byte seed identifies a node by a 32-byte public key. Every node announces its listener under the HyperDHT hash of its public key. Only ultrapeers announce on the discovery topic, SHA-256 of the UTF-8 string `hypertella/2/public`.
 
 On startup the node tries explicit keys and a shuffled cache of up to 32 recent ultrapeers. It deduplicates and shuffles discovery results and retains up to three distinct HyperDHT relay addresses per key for the connection attempt. With no spare mesh slots it skips the topic lookup and renews announcements every 180–240 seconds. With spare slots it refreshes after 45–75 seconds, or 5–10 seconds when disconnected. Losing a peer can accelerate this schedule.
 
@@ -16,7 +16,7 @@ Both automatic promotion paths sample [available RAM](src/memory.rs) only when p
 
 ## Frames
 
-Each encrypted message is one frame. Integers are unsigned and little endian. Numbers in brackets below are byte counts. Single-byte fields omit the count. The first byte selects the type. The version byte is `1`. During the research preview, the wire format can change incompatibly within v1. Peers using different bitmap sizes can discover each other but will reject each other's ROUTE frames.
+Each encrypted message is one frame. Integers are unsigned and little endian. Numbers in brackets below are byte counts. Single-byte fields omit the count. The first byte selects the type. The version byte is `2`.
 
 | Type | Fields following the type byte |
 | --- | --- |
@@ -28,8 +28,9 @@ Each encrypted message is one frame. Integers are unsigned and little endian. Nu
 | 6 GET | version, SHA-256 [32], offset [8], length [8] |
 | 7 DATA | GET acknowledgement, chunk bytes, or empty browse terminator as described below |
 | 8 ERROR | reason (1 unsupported request, 2 unavailable file, 3 bad range, 4 full role) |
+| 9 PUSH | On a search stream, TTL, hops, ID [16], source key [32], requester key [32], signature [64]. As the first frame of a new stream, version, ID [16] |
 
-The initiator sends HELLO, GET or BROWSE. For search, both peers send HELLO. Leaf-to-leaf search sessions are invalid. Free slot counts saturate at 255. A leaf must advertise zero free leaf slots. HELLO is exactly five bytes. Later HELLO frames from ultrapeers update capacity only. Roles are fixed during a session.
+The initiator sends HELLO, GET, BROWSE or a PUSH callback. For search, both peers send HELLO. Leaf-to-leaf search sessions are invalid. Free slot counts saturate at 255. A leaf must advertise zero free leaf slots. HELLO is exactly five bytes. Later HELLO frames from ultrapeers update capacity only. Roles are fixed during a session.
 
 After HELLO, a leaf sends its ROUTE to its ultrapeer. Two ultrapeers exchange ROUTE frames. Search traffic follows this exchange. Malformed frames can close the stream. See [session.rs](src/session.rs) and [wire.rs](src/wire.rs).
 
@@ -60,6 +61,27 @@ QUERY credits must be in the range 1–256. TTL must be positive and TTL plus ho
 Each responding peer sends at most one result group per query ID. A result group contains a count (1–50), source key [32] and that many offers. Each offer has SHA-256 [32], file size [8], filename length [2] and 1–1,024 UTF-8 bytes without controls. A direct hit must identify its sender. Routed hits start at zero hops with TTL equal to the query distance and follow the reverse route.
 
 [Transfers](src/transfer.rs) use separate encrypted streams to the source key. BROWSE returns up to 1,000 offers in HIT groups and ends with a one-byte DATA frame. GET specifies a half-open byte range. The server checks for overflow, file changes and out-of-bounds requests. On success it echoes the entire request with the GET byte replaced by DATA. Subsequent DATA frames each carry 1–65,536 file bytes. The requested length ends the transfer. A downloader checks the acknowledgement before appending, rejects excess or truncated data, checks final size and by default verifies the SHA-256 of the entire file including any resumed prefix.
+
+## PUSH callbacks
+
+PUSH asks the source to open the transfer stream. For a search result three hops away, the HIT travels `source → B → A → requester`, PUSH takes `requester → A → B → source`, and the source connects directly to the requester. A and B see both public keys. Only the two endpoints see the subsequent BROWSE or GET and its response.
+
+1. **Requester.** Try a normal HyperDHT connection. If it fails or stalls, send one PUSH with TTL 4 and hops 0 over the search link to the source, or back along a recent HIT for that source. Use a fresh ID consisting of Unix seconds [8] followed by random bytes [8]. Sign the concatenation `UTF8("hypertella/2/push") || ID || source || requester` with the requester's Ed25519 identity. Use raw bytes without length prefixes.
+2. **Routing.** When sending a HIT, remember which link received it and which link it came from, keyed by the recipient link and source key. Keep the newest route for up to 120 seconds. A neighbor can request a callback directly without a HIT. At zero hops the requester must match the authenticated sender. At later hops require an ultrapeer that received a HIT for this source. Only ultrapeers forward, to one recorded link, decrementing TTL and incrementing hops. Drop expired requests, blocked keys and invalid hop counts. Never forward with TTL 1.
+3. **Source.** Check that the source key is yours, the timestamp is within 120 seconds of your clock and the signature verifies under the requester key. Reject repeated IDs for 240 seconds and rate-limit callbacks. Dial the requester key once via HyperDHT. Send exactly `[9, 2] || ID` and wait for the ordinary BROWSE or GET. Never request a callback for a callback.
+
+Accept a callback only for a pending pair of authenticated source key and ID. Use the first successful stream once and discard late arrivals. The reference client starts PUSH after the smaller of two seconds and a quarter of the connect timeout, or immediately on failure. Both attempts share the original deadline. With no route, only the direct attempt is possible.
+
+### Signature test vector
+
+This example uses Node.js `crypto.sign(null, message, privateKey)` and is [verified in Rust](src/wire.rs). All fields are hexadecimal. The fixed timestamp is for signature testing only.
+
+```text
+ID         00f15365000000000102030405060708
+source     4242424242424242424242424242424242424242424242424242424242424242
+requester  b346e29b09041ce21b2abf18f2641da15a5c575be77b716940d98eb4bec9e8ca
+signature  79ed90cc10fe70946ac8c712cf0c6ff7bba1ccc520824b789a2d55ee9255e3e326e91651f27681345298980bdf5df064a414f4909da88093366c5773600f4a08
+```
 
 ## Local resource and download policy
 

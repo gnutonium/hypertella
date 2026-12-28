@@ -1,3 +1,5 @@
+mod push;
+
 use crate::{
     catalog::Catalog,
     downloads::Hit,
@@ -149,6 +151,7 @@ pub struct Router {
     next_result: u64,
     next_search: u64,
     forward: Bucket,
+    pushes: push::Routes,
 }
 const LIFETIME: Duration = Duration::from_secs(120);
 impl Router {
@@ -166,6 +169,7 @@ impl Router {
             next_result: 1,
             next_search: 1,
             forward: Bucket::new(200.),
+            pushes: push::Routes::default(),
             stats: Stats::default(),
         }
     }
@@ -207,6 +211,7 @@ impl Router {
         );
     }
     pub fn prune(&mut self) {
+        self.pushes.prune();
         while self
             .order
             .front()
@@ -391,8 +396,8 @@ impl Router {
             } else {
                 vec![]
             };
-            if !hits.is_empty() {
-                sender.send(
+            if !hits.is_empty()
+                && sender.send(
                     Packet {
                         id: p.id,
                         kind: HIT,
@@ -402,7 +407,9 @@ impl Router {
                         data: &wire::hits(self.local, &hits),
                     }
                     .encode(),
-                );
+                )
+            {
+                self.pushes.record(Some(from), self.local, None);
             }
             self.remember(p.id, Some(from));
             self.broadcast(Some(from), &q, p);
@@ -411,6 +418,7 @@ impl Router {
                 text: q.text,
             }));
         }
+        ensure!(p.kind == HIT, "expected query or hit");
         let Some(route) = self.routes.get_mut(&p.id) else {
             return Ok(None);
         };
@@ -428,18 +436,20 @@ impl Router {
             if self.ultra
                 && p.ttl > 1
                 && let Some(peer) = self.peers.get(&back)
-            {
-                peer.send(
+                && peer.send(
                     Packet {
                         ttl: p.ttl - 1,
                         hops: p.hops + 1,
                         ..p
                     }
                     .encode(),
-                );
+                )
+            {
+                self.pushes.record(Some(back), key, Some(from));
             }
             return Ok(None);
         }
+        self.pushes.record(None, key, Some(from));
         Ok(self.ingest(p.id, key, format!("p{from}"), p.hops + 1, hits))
     }
     pub fn ingest(
@@ -492,10 +502,10 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn router(ultra: bool) -> Router {
+    pub(super) fn router(ultra: bool) -> Router {
         Router::new([0; 32], ultra, Arc::default(), HashSet::new())
     }
-    fn add(r: &mut Router, id: u64, ultra: bool, word: &str) -> mpsc::Receiver<Vec<u8>> {
+    pub(super) fn add(r: &mut Router, id: u64, ultra: bool, word: &str) -> mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::channel(32);
         let mut table = Table::default();
         table.add(word);

@@ -26,6 +26,14 @@ cargo run --locked --no-default-features --example browse_peer -- <desktop-publi
 
 This contacts the public HyperDHT with a temporary identity and an empty shared folder. The harness checks both DHT records, tries an `mp3` search through the desktop, and browses each key directly. It prints timings and offer counts without listing filenames or downloading anything. A lookup can succeed even if a peer can no longer accept a direct connection. A successful empty listing means the peer returned zero offers.
 
+To isolate the direct connection from PUSH, use a temporary identity without a search session or shared files. Supply an exact filename to browse first, or add a known byte length and SHA-256 to skip the listing.
+
+```sh
+cargo run --locked --no-default-features --example download_peer -- <remote-public-key> image.png [<bytes> <sha256-hex>]
+```
+
+The probe verifies the length and digest of a nonempty file up to 64 MiB and discards it. To test automatic callbacks locally, run `cargo test --locked --test headless inbound_leaf_transfers` and `cargo test --locked --test network three_hop_push`. Both tests prevent new connections to the source while allowing connections in the other direction.
+
 ## Desktop, terminal and library
 
 The default `gui` feature includes the desktop and terminal in one executable. Run `cargo run -- --cli` to skip window initialization. For a terminal-only source build, use `cargo build --release --locked --no-default-features --features cli`. The container uses this configuration.

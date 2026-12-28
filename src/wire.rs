@@ -1,6 +1,10 @@
 //! One message per encrypted stream frame. All integers are little endian.
 use crate::{qrp, transport::Key};
 use anyhow::{Context, Result, ensure};
+use peeroxide_dht::{
+    crypto::{sign_detached, verify_detached},
+    hyperdht::KeyPair,
+};
 use serde::{Deserialize, Serialize};
 pub const HELLO: u8 = 1;
 pub const ROUTE: u8 = 2;
@@ -10,7 +14,8 @@ pub const BROWSE: u8 = 5;
 pub const GET: u8 = 6;
 pub const DATA: u8 = 7;
 pub const ERROR: u8 = 8;
-pub const VERSION: u8 = 1;
+pub const PUSH: u8 = 9;
+pub const VERSION: u8 = 2;
 pub const MAX_HOPS: u8 = 4;
 pub const MAX_HITS: usize = 50;
 pub const MAX_BUDGET: u16 = 256;
@@ -56,6 +61,9 @@ pub fn packet(mut buf: &[u8]) -> Result<Packet<'_>> {
             "bad query"
         );
         b
+    } else if kind == PUSH {
+        ensure!(buf.len() == Push::LEN, "bad push");
+        0
     } else {
         ensure!(kind == HIT && buf.len() <= 33 + 1066 * MAX_HITS, "bad hit");
         0
@@ -68,6 +76,40 @@ pub fn packet(mut buf: &[u8]) -> Result<Packet<'_>> {
         budget,
         data: buf,
     })
+}
+
+pub struct Push {
+    pub source: Key,
+    pub requester: Key,
+    signature: [u8; 64],
+}
+
+impl Push {
+    const LEN: usize = 32 + 32 + 64;
+
+    fn message(id: Id, source: Key, requester: Key) -> Vec<u8> {
+        [b"hypertella/2/push".as_slice(), &id, &source, &requester].concat()
+    }
+
+    pub fn encode(id: Id, source: Key, requester: &KeyPair) -> Vec<u8> {
+        let message = Self::message(id, source, requester.public_key);
+        let signature = sign_detached(&message, &requester.secret_key);
+        [&source[..], &requester.public_key, &signature].concat()
+    }
+
+    pub fn parse(mut data: &[u8]) -> Result<Self> {
+        ensure!(data.len() == Self::LEN, "bad push");
+        Ok(Self {
+            source: take(&mut data)?,
+            requester: take(&mut data)?,
+            signature: take(&mut data)?,
+        })
+    }
+
+    pub fn verify(&self, id: Id) -> bool {
+        let message = Self::message(id, self.source, self.requester);
+        verify_detached(&self.signature, &message, &self.requester)
+    }
 }
 
 pub struct Query {
@@ -179,6 +221,30 @@ pub fn parse_hits(mut data: &[u8]) -> Result<(Key, Vec<Offer>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn node_ed25519_push_vector() {
+        // Generated independently with Node's crypto.sign(null, message, privateKey).
+        let id = 0x0807060504030201000000006553f100u128.to_le_bytes();
+        let signature = hex::decode(concat!(
+            "79ed90cc10fe70946ac8c712cf0c6ff7bba1ccc520824b789a2d55ee9255e3e3",
+            "26e91651f27681345298980bdf5df064a414f4909da88093366c5773600f4a08",
+        ))
+        .unwrap();
+        let requester =
+            hex::decode("b346e29b09041ce21b2abf18f2641da15a5c575be77b716940d98eb4bec9e8ca")
+                .unwrap();
+        let mut frame = [&[PUSH, 4, 0][..], &id, &[0x42; 32], &requester, &signature].concat();
+        let p = packet(&frame).unwrap();
+        let mut push = Push::parse(p.data).unwrap();
+        assert!(push.verify(p.id));
+        assert!(!push.verify([0; 16]));
+        push.source[0] ^= 1;
+        assert!(!push.verify(p.id));
+        assert!(packet(&frame[..frame.len() - 1]).is_err());
+        frame.push(0);
+        assert!(packet(&frame).is_err());
+    }
+
     #[test]
     fn frames() {
         let q = Query::new(&urn([34; 32])).unwrap();

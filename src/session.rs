@@ -5,13 +5,19 @@ use crate::{
     routing::Capacity,
     transfer::{self, read, send},
     transport::{Connection, Key, Relays, Transport, transfer_limits},
-    wire::{self, ERROR, HELLO, ROUTE, VERSION},
+    wire::{self, ERROR, HELLO, Id, PUSH, ROUTE, VERSION},
 };
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 use tokio::{sync::mpsc, time::timeout};
 
-pub enum Event {
+pub(crate) enum Start {
+    Dial(Relays),
+    Incoming(Box<Connection>),
+    Callback(Id),
+}
+
+pub(crate) enum Event {
     Open {
         ultra: bool,
         capacity: Capacity,
@@ -22,6 +28,7 @@ pub enum Event {
     Table(Table),
     Capacity(Capacity),
     Packet(Vec<u8>),
+    Callback(Id, Box<Connection>),
     Closed(Option<String>),
 }
 pub type Events = mpsc::Sender<(u64, Event)>;
@@ -31,7 +38,6 @@ pub struct Session {
     pub ultra: bool,
     pub capacity: Capacity,
     pub rotate: bool,
-    pub relays: Relays,
     pub cfg: Config,
     pub tx: Events,
     pub uploads: crate::uploads::Uploads,
@@ -64,40 +70,38 @@ impl Session {
     }
     pub async fn run(
         self,
-        incoming: Option<Connection>,
+        start: Start,
         net: Transport,
         key: Key,
         catalog: Arc<Catalog>,
         advertised: Table,
     ) {
         let result = async {
-            let outbound = incoming.is_none();
+            let outbound = matches!(start, Start::Dial(_));
             let wait = self.cfg.wait();
-            let mut conn = match incoming {
-                Some(c) => c,
-                None => net.connect_search(key, wait, &self.relays).await?,
+            let mut conn = match start {
+                Start::Incoming(c) => *c,
+                Start::Dial(relays) => net.connect_search(key, wait, &relays).await?,
+                Start::Callback(id) => {
+                    // Never request another callback for a callback.
+                    let mut conn = net.dial_transfer(key, wait).await?;
+                    send(&mut conn, &[&[PUSH, VERSION][..], &id].concat(), wait).await?;
+                    let first = read(&mut conn, wait).await?;
+                    return self.serve(conn, first, catalog).await;
+                }
             };
             let greeting = hello(self.ultra, self.capacity);
             if outbound {
                 send(&mut conn, &greeting, wait).await?
             }
             let first = read(&mut conn, wait).await?;
-            if !outbound && first.first() != Some(&HELLO) {
+            if !outbound && let [PUSH, VERSION, id @ ..] = first.as_slice() {
+                let id = id.try_into().context("bad callback ID")?;
                 transfer_limits(&conn);
-                let result = transfer::serve_inner(
-                    &mut conn,
-                    first,
-                    catalog,
-                    self.local,
-                    self.cfg.idle(),
-                    Some((&self.uploads, self.id)),
-                )
-                .await;
-                let shutdown = timeout(wait, conn.stream.shutdown()).await;
-                if result.is_ok() && matches!(shutdown, Ok(Ok(()))) {
-                    self.uploads.acknowledge(self.id);
-                }
-                return result;
+                return self.emit(Event::Callback(id, Box::new(conn))).await;
+            }
+            if !outbound && first.first() != Some(&HELLO) {
+                return self.serve(conn, first, catalog).await;
             }
             drop(catalog);
             let (ultra, cap) = role(&first)?;
@@ -121,6 +125,28 @@ impl Session {
         let _ = self
             .emit(Event::Closed(result.err().map(|e| e.to_string())))
             .await;
+    }
+    async fn serve(
+        &self,
+        mut conn: Connection,
+        first: Vec<u8>,
+        catalog: Arc<Catalog>,
+    ) -> Result<()> {
+        transfer_limits(&conn);
+        let result = transfer::serve_inner(
+            &mut conn,
+            first,
+            catalog,
+            self.local,
+            self.cfg.idle(),
+            Some((&self.uploads, self.id)),
+        )
+        .await;
+        let shutdown = timeout(self.cfg.wait(), conn.stream.shutdown()).await;
+        if result.is_ok() && matches!(shutdown, Ok(Ok(()))) {
+            self.uploads.acknowledge(self.id);
+        }
+        result
     }
     async fn search(
         &self,
@@ -190,7 +216,7 @@ mod tests {
             leaves: 45,
             mesh: 3,
         };
-        assert_eq!(hello(true, cap), [HELLO, 1, 1, 45, 3]);
+        assert_eq!(hello(true, cap), [HELLO, 2, 1, 45, 3]);
         assert_eq!(role(&hello(true, cap)).unwrap(), (true, cap));
         assert!(role(&[HELLO, VERSION + 1, 1, 2, 3]).is_err());
         assert!(role(&hello(false, cap)).is_err());

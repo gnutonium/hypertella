@@ -67,6 +67,15 @@ fn profile(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn routed_search_and_native_transfer() {
+    routed_transfer(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn three_hop_push_when_source_cannot_accept_connections() {
+    routed_transfer(true).await;
+}
+
+async fn routed_transfer(require_push: bool) {
     tokio::time::timeout(Duration::from_secs(30), async {
         let rt = libudx::UdxRuntime::new().unwrap();
         let mut cfg = HyperDhtConfig::default();
@@ -157,6 +166,12 @@ async fn routed_search_and_native_transfer() {
             .unwrap()
         );
         assert_eq!(seeker.router.stats.sent, 2);
+        let target = peeroxide_dht::crypto::hash(&source);
+        if require_push {
+            // Keep the source's record, but fail dials to it immediately.
+            // The request must follow the HIT through both ultrapeers.
+            root.router().lock().unwrap().delete(&target);
+        }
         let hash = hit.offer.sha256;
         let partial = dir.join("partial.bin");
         fs::write(&partial, &bytes[..12345]).unwrap();
@@ -166,13 +181,12 @@ async fn routed_search_and_native_transfer() {
             .unwrap();
         seeker.queue.action(&id, "pause").await.unwrap();
         seeker.queue.action(&id, "resume").await.unwrap();
-        let (left, right) = nodes.split_at_mut(3);
-        let (listing, _) = tokio::join!(left[2].browse(source), async {
-            for _ in 0..50 {
-                pump(right).await;
-            }
-        });
-        listing.unwrap();
+        let (hubs, leaves) = nodes.split_at_mut(2);
+        let (seeker, others) = leaves.split_first_mut().unwrap();
+        tokio::select! {
+            result = seeker.browse(source) => result.unwrap(),
+            _ = async { loop { pump(hubs).await; pump(others).await; } } => unreachable!(),
+        };
         assert_eq!(nodes[2].router.searches[1].hits.len(), 1);
         for _ in 0..300 {
             pump(&mut nodes).await;
@@ -209,6 +223,9 @@ async fn routed_search_and_native_transfer() {
             }
         }
         assert_eq!(nodes[2].queue.store.jobs[1].status, "verification_failed");
+        if require_push {
+            assert!(root.router().lock().unwrap().get(&target).is_none());
+        }
         for n in &mut nodes {
             n.stop().await.unwrap()
         }

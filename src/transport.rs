@@ -1,5 +1,7 @@
 //! HyperDHT listener. Search and transfers each get their own encrypted stream.
 //! A swarm's one-connection-per-key policy would reject concurrent GETs.
+pub(crate) mod push;
+
 use anyhow::{Context, Result, ensure};
 use libudx::UdxRuntime;
 use peeroxide_dht::{
@@ -44,7 +46,7 @@ pub(crate) fn transfer_limits(conn: &Connection) {
 type Reply = oneshot::Sender<Option<Vec<u8>>>;
 const SETUP: Duration = Duration::from_secs(30);
 fn topic() -> Key {
-    Sha256::digest(b"hypertella/1/public").into()
+    Sha256::digest(format!("hypertella/{}/public", crate::wire::VERSION)).into()
 }
 
 #[derive(Clone)]
@@ -52,6 +54,7 @@ pub struct Transport {
     dht: HyperDhtHandle,
     runtime: Arc<UdxRuntime>,
     identity: Arc<KeyPair>,
+    push: Option<mpsc::Sender<push::Request>>,
 }
 impl Transport {
     pub async fn start(
@@ -74,6 +77,7 @@ impl Transport {
             dht,
             runtime,
             identity,
+            push: None,
         };
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(net.clone().listen(events, tx, limit));
@@ -136,6 +140,13 @@ impl Transport {
         Ok(Some(candidates))
     }
     pub async fn connect(&self, key: Key, wait: Duration) -> Result<Connection> {
+        let direct = self.dial_transfer(key, wait);
+        match &self.push {
+            Some(requests) => push::connect(key, wait, requests, direct).await,
+            None => direct.await,
+        }
+    }
+    pub(crate) async fn dial_transfer(&self, key: Key, wait: Duration) -> Result<Connection> {
         self.open(key, wait, &[], TRANSFER).await
     }
     pub(crate) async fn connect_search(

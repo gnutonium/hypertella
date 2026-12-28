@@ -123,7 +123,9 @@ Searches match an archive’s own path or SHA-256. Files inside an archive are e
 
 ## Connect to peers
 
-HyperDHT discovers ultrapeers automatically. Leaves connect to ultrapeers and can browse or download directly from any source. Two leaves cannot open a search session with each other. Public keys have 64 hexadecimal digits. Run `status` for your public key and `peers` for connected public keys. The direction column shows which side initiated each connection. Short IDs such as `p1` last for one session.
+HyperDHT discovers ultrapeers automatically. Leaves connect to ultrapeers and can browse or download directly from any source. Two leaves cannot open a search session with each other. Public keys have 64 hexadecimal digits. Run `status` for your public key and `peers` for connected public keys. The direction column shows who opened the search connection. Short IDs such as `p1` last for one session.
+
+Either side can open the connection for a browse or download. Hypertella can request a callback over a search link or along a recent result’s route. Peers forwarding the request see both public keys. File data goes directly between the two endpoints.
 
 | Command | Effect |
 | --- | --- |
