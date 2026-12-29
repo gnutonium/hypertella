@@ -61,7 +61,7 @@ impl Default for Config {
             download_idle_timeout_ms: 60000,
             verify_downloads: true,
             rescan_shares_sec: 30,
-            connect_timeout_ms: 20000,
+            connect_timeout_ms: 30_000,
             bootstrap: None,
         }
     }
@@ -241,6 +241,17 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connection_timeout_defaults_and_overrides() {
+        let defaults: Config = serde_json::from_str("{}").unwrap();
+        let example: Document =
+            serde_json::from_str(include_str!("../hypertella.json.example")).unwrap();
+        assert_eq!(defaults.wait(), Duration::from_secs(30));
+        assert_eq!(example.config.wait(), defaults.wait());
+        let custom: Config = serde_json::from_str(r#"{"connectTimeoutMs":4500}"#).unwrap();
+        assert_eq!(custom.wait(), Duration::from_millis(4500));
+    }
+
     #[test]
     fn example_stays_seed_free() {
         let d = tempfile::tempdir().unwrap();

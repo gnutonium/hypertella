@@ -160,7 +160,7 @@ Edit `config` in `hypertella.json` while stopped. Leave `state` alone and keep i
 | `downloadRetryLimit` | 10 attempts without progress per source. |
 | `downloadRetryBackoffSec` | 60 seconds before retrying a source. |
 | `downloadIdleTimeoutMs` | 60,000 milliseconds of inactivity. |
-| `connectTimeoutMs` | 20,000 milliseconds for a connection. |
+| `connectTimeoutMs` | 30,000 milliseconds to connect. The direct attempt and any PUSH callback share this deadline. |
 | `maxConnections` | 140 search peers in total across both roles. |
 | `bootstrap` | Optional array of HyperDHT bootstrap addresses in host:port form. Omit for the public DHT. |
 

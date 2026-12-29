@@ -15,6 +15,6 @@
     "downloadIdleTimeoutMs": 60000,
     "verifyDownloads": true,
     "rescanSharesSec": 30,
-    "connectTimeoutMs": 20000
+    "connectTimeoutMs": 30000
   }
 }
