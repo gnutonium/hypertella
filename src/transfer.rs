@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn checked_ranges() {
         let req = request([9; 32], 1 << 36, 1 << 42);
-        assert_eq!(&req[..2], &[GET, 2]);
+        assert_eq!(&req[..2], &[GET, 1]);
         assert_eq!(range(&req[2..]).unwrap(), ([9; 32], 1 << 36, 1 << 42));
         assert!(range(&request([9; 32], u64::MAX, 1)[2..]).is_err());
         assert!(range(&req[3..]).is_err());

@@ -1,6 +1,6 @@
 # Hypertella wire protocol
 
-Hypertella is a peer-to-peer protocol for locating shared files by name or SHA-256 hash and retrieving them from a peer that holds a copy. This document describes wire version 2.
+Hypertella is a peer-to-peer protocol for locating shared files by name or SHA-256 hash and retrieving them from a peer that holds a copy. This document describes wire version 1.
 
 [Discovery](#discovery-and-roles) · [Routing summaries](#routing-summaries) · [Search](#bounded-searches) · [Transfers](#offers-and-direct-transfers) · [Callbacks](#push-callbacks) · [Frame layouts](#frames) · [Client policy](#local-resource-and-download-policy) · [Example](#routed-transfer-example)
 
@@ -25,7 +25,7 @@ Peers maintain long-lived connections called **search links**. Together these li
 
 The links between ultrapeers form the **mesh**. A leaf can attach to several ultrapeers but never forwards traffic between them. This division lets a leaf participate in searches without maintaining connections to every peer it can reach. Both roles can provide and download files.
 
-Every peer announces its listener under the HyperDHT hash of its public key. A requester can use that key to contact a specific peer. Ultrapeers also announce on a common discovery topic, the SHA-256 of the UTF-8 string `hypertella/2/public`. A new peer can look up this topic to find its first search links.
+Every peer announces its listener under the HyperDHT hash of its public key. A requester can use that key to contact a specific peer. Ultrapeers also announce on a common discovery topic, the SHA-256 of the UTF-8 string `hypertella/1/public`. A new peer can look up this topic to find its first search links.
 
 ### Stream setup
 
@@ -156,9 +156,9 @@ The router uses the newest matching PUSH route for up to 120 seconds. Each forwa
 ### Callback exchange
 
 1. The [requester](src/transport/push.rs) attempts a direct connection. On failure it requests a callback immediately. If the attempt stalls, the client sends one PUSH after the shorter of two seconds and one quarter of the connection timeout. Both attempts share the original deadline.
-2. The requester creates a fresh PUSH ID from an eight-byte little-endian Unix timestamp in seconds followed by eight random bytes. It signs `UTF8("hypertella/2/push") || ID || source || requester` with its Ed25519 identity. The operator `||` denotes raw byte concatenation without length prefixes. The signature binds both public keys and the ID while allowing forwarders to update the hop counters.
+2. The requester creates a fresh PUSH ID from an eight-byte little-endian Unix timestamp in seconds followed by eight random bytes. It signs `UTF8("hypertella/1/push") || ID || source || requester` with its Ed25519 identity. The operator `||` denotes raw byte concatenation without length prefixes. The signature binds both public keys and the ID while allowing forwarders to update the hop counters.
 3. The PUSH starts with TTL 4 and zero hops. On the first link the requester key must match the authenticated sender. On later links the sender must be an ultrapeer to which the recipient sent a HIT for this source. Each forwarder decrements TTL and increments `hops`. Forwarding stops at TTL 1. Recipients reject invalid hop counts, blocked keys, identical endpoint keys and timestamps more than 120 seconds from the local clock.
-4. The source checks that the destination key is its own and [verifies the signature](#signature-test-vector) under the requester key. It rate-limits callbacks and rejects repeated IDs for 240 seconds. It connects to the requester once via HyperDHT, sends `[9, 2] || ID` as the first frame and waits for BROWSE or GET. A callback cannot initiate another callback.
+4. The source checks that the destination key is its own and [verifies the signature](#signature-test-vector) under the requester key. It rate-limits callbacks and rejects repeated IDs for 240 seconds. It connects to the requester once via HyperDHT, sends `[9, 1] || ID` as the first frame and waits for BROWSE or GET. A callback cannot initiate another callback.
 5. The requester accepts a callback only if the authenticated source key and PUSH ID match a pending request. It uses the first successful connection and discards late arrivals.
 
 ## Visibility of routed traffic
@@ -167,7 +167,7 @@ Encryption applies to each stream. An ultrapeer can read the queries and offers 
 
 ## Frames
 
-The [wire format](src/wire.rs) assigns one frame to each encrypted message. The first byte selects the frame type. The stream and the current phase of the exchange determine the interpretation of HIT, DATA and PUSH. All version fields carry the value `2`.
+The [wire format](src/wire.rs) assigns one frame to each encrypted message. The first byte selects the frame type. The stream and the current phase of the exchange determine the interpretation of HIT, DATA and PUSH. All version fields carry the value `1`.
 
 A suffix `[n]` gives the field width in bytes. Integers are unsigned and little endian, with a width of one byte unless specified. Keys, hashes and signatures are raw bytes.
 
@@ -232,8 +232,8 @@ The following PUSH signature was generated with Node.js `crypto.sign(null, messa
 ```text
 ID         00f15365000000000102030405060708
 source     4242424242424242424242424242424242424242424242424242424242424242
-requester  b346e29b09041ce21b2abf18f2641da15a5c575be77b716940d98eb4bec9e8ca
-signature  79ed90cc10fe70946ac8c712cf0c6ff7bba1ccc520824b789a2d55ee9255e3e326e91651f27681345298980bdf5df064a414f4909da88093366c5773600f4a08
+requester  ef9534dba6d97eeeee71117866b19f48359d4cda779b88eb210b647460df0673
+signature  d2a8db4296135587f7643fa26656ea2752a249ef74bab0dd2489262180b0fd56561863759e45958e3ed7a562737e69e248027cfc3d255fe9a6bd7add1e4bf303
 ```
 
 ## Local resource and download policy

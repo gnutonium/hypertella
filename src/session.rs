@@ -216,7 +216,7 @@ mod tests {
             leaves: 45,
             mesh: 3,
         };
-        assert_eq!(hello(true, cap), [HELLO, 2, 1, 45, 3]);
+        assert_eq!(hello(true, cap), [HELLO, 1, 1, 45, 3]);
         assert_eq!(role(&hello(true, cap)).unwrap(), (true, cap));
         assert!(role(&[HELLO, VERSION + 1, 1, 2, 3]).is_err());
         assert!(role(&hello(false, cap)).is_err());

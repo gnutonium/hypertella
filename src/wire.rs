@@ -15,12 +15,16 @@ pub const GET: u8 = 6;
 pub const DATA: u8 = 7;
 pub const ERROR: u8 = 8;
 pub const PUSH: u8 = 9;
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 1;
 pub const MAX_HOPS: u8 = 4;
 pub const MAX_HITS: usize = 50;
 pub const MAX_BUDGET: u16 = 256;
 pub type Id = [u8; 16];
 pub type Hash = [u8; 32];
+
+pub(crate) fn domain(purpose: &str) -> String {
+    format!("hypertella/{VERSION}/{purpose}")
+}
 
 pub fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
     let (v, rest) = data.split_first_chunk::<N>().context("short frame")?;
@@ -88,7 +92,7 @@ impl Push {
     const LEN: usize = 32 + 32 + 64;
 
     fn message(id: Id, source: Key, requester: Key) -> Vec<u8> {
-        [b"hypertella/2/push".as_slice(), &id, &source, &requester].concat()
+        [domain("push").as_bytes(), &id, &source, &requester].concat()
     }
 
     pub fn encode(id: Id, source: Key, requester: &KeyPair) -> Vec<u8> {
@@ -224,14 +228,14 @@ mod tests {
     #[test]
     fn node_ed25519_push_vector() {
         // Generated independently with Node's crypto.sign(null, message, privateKey).
-        let id = 0x0807060504030201000000006553f100u128.to_le_bytes();
+        let id = hex::decode("00f15365000000000102030405060708").unwrap();
         let signature = hex::decode(concat!(
-            "79ed90cc10fe70946ac8c712cf0c6ff7bba1ccc520824b789a2d55ee9255e3e3",
-            "26e91651f27681345298980bdf5df064a414f4909da88093366c5773600f4a08",
+            "d2a8db4296135587f7643fa26656ea2752a249ef74bab0dd2489262180b0fd56",
+            "561863759e45958e3ed7a562737e69e248027cfc3d255fe9a6bd7add1e4bf303",
         ))
         .unwrap();
         let requester =
-            hex::decode("b346e29b09041ce21b2abf18f2641da15a5c575be77b716940d98eb4bec9e8ca")
+            hex::decode("ef9534dba6d97eeeee71117866b19f48359d4cda779b88eb210b647460df0673")
                 .unwrap();
         let mut frame = [&[PUSH, 4, 0][..], &id, &[0x42; 32], &requester, &signature].concat();
         let p = packet(&frame).unwrap();

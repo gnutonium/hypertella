@@ -46,7 +46,7 @@ pub(crate) fn transfer_limits(conn: &Connection) {
 type Reply = oneshot::Sender<Option<Vec<u8>>>;
 const SETUP: Duration = Duration::from_secs(30);
 fn topic() -> Key {
-    Sha256::digest(format!("hypertella/{}/public", crate::wire::VERSION)).into()
+    Sha256::digest(crate::wire::domain("public")).into()
 }
 
 #[derive(Clone)]
