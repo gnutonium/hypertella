@@ -32,6 +32,7 @@ pub struct PeerInfo {
     pub key: Key,
     pub ultra: bool,
     pub outbound: bool,
+    pub software: crate::Software,
 }
 #[derive(Clone, Debug)]
 pub struct SearchInfo {
@@ -219,6 +220,7 @@ impl Client {
                     key: p.key,
                     ultra: p.ultra,
                     outbound: p.outbound,
+                    software: p.software,
                 })
                 .collect())
         })
@@ -235,6 +237,25 @@ impl Client {
     /// Use [Event::PeerConnected] or [Self::peers] to confirm a connection.
     pub fn connect(&self, key: Key) -> Request<()> {
         self.call(move |n| n.connect(key))
+    }
+    /// Listen for incoming DIRECT requests for this exact protocol and version.
+    pub fn listen_direct(
+        &self,
+        protocol: impl Into<String>,
+        version: u8,
+    ) -> Request<crate::DirectListener> {
+        let protocol = protocol.into();
+        self.call(move |n| n.listen_direct(protocol, version))
+    }
+    /// Negotiate an application stream with a known public key.
+    pub fn open_direct(
+        &self,
+        key: Key,
+        request: crate::DirectRequest,
+    ) -> Request<crate::transport::Connection> {
+        self.submit(move |reply| {
+            Command::Call(Box::new(move |n| n.start_direct(key, request, reply)))
+        })
     }
     pub fn block(&self, key: Key) -> Request<()> {
         self.submit(|tx| Command::Block(key, true, tx))

@@ -116,6 +116,7 @@ impl Router {
             ttl: wire::MAX_HOPS,
             budget: 0,
             data: &data,
+            extensions: Default::default(),
         };
         next.send(packet.encode()).then_some(id)
     }
@@ -233,18 +234,19 @@ mod tests {
             kind: wire::PUSH,
             budget: 0,
             data: &wire::Push::encode(id, [3; 32], &requester),
+            extensions: wire::Extensions::parse(b"\x11\0x\xff").unwrap(),
         }
         .encode();
         hub.pushes.record(Some(1), [3; 32], Some(3));
         hub.receive_push(2, &frame).unwrap();
-        frame[1] = 1;
+        frame[3] = 1;
         hub.receive_push(1, &frame).unwrap();
         assert!(downstream.is_empty());
-        frame[1] = 3;
+        frame[3] = 3;
         hub.receive_push(1, &frame).unwrap();
         let forwarded = downstream.try_recv().unwrap();
-        assert_eq!(&forwarded[..3], &[wire::PUSH, 2, 2]);
-        assert_eq!(&forwarded[3..], &frame[3..]);
+        assert_eq!(&forwarded[..5], &[wire::PUSH, 4, 0, 2, 2]);
+        assert_eq!(&forwarded[5..], &frame[5..]);
         hub.pushes.recent[0].created -= LIFETIME;
         hub.receive_push(1, &frame).unwrap();
         assert!(downstream.is_empty());

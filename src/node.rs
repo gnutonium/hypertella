@@ -2,12 +2,14 @@ use crate::{
     Event,
     catalog::{Catalog, Scan},
     config::{Mode, Profile, key},
+    direct::{self, DirectListener, DirectRequest},
     downloads::Queue,
     overlay::{Election, capacity},
     routing::{Capacity, Peer, Router},
     session::{Event as SessionEvent, Session, Start},
     transfer,
     transport::{Candidates, Connection, Key, Relays, Transport},
+    wire,
 };
 use anyhow::{Context, Result, ensure};
 use rand::seq::SliceRandom;
@@ -17,12 +19,20 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkKind {
+    Incoming,
+    SearchDial,
+    Callback,
+    Direct,
+    Closing,
+}
+
 struct Link {
     key: Key,
-    outbound: bool,
+    kind: LinkKind,
     task: JoinHandle<()>,
     ultra: bool,
-    callback: bool,
 }
 impl Drop for Link {
     fn drop(&mut self) {
@@ -37,6 +47,7 @@ pub struct Node {
     net: Transport,
     pushes: crate::transport::push::Pushes,
     links: HashMap<u64, Link>,
+    listeners: direct::Listeners,
     next: u64,
     incoming: mpsc::Receiver<Connection>,
     tx: mpsc::Sender<(u64, SessionEvent)>,
@@ -88,6 +99,7 @@ impl Node {
             pushes: net.enable_push(),
             net,
             links: HashMap::new(),
+            listeners: Default::default(),
             next: 1,
             incoming,
             tx,
@@ -157,7 +169,10 @@ impl Node {
         k != self.net.key() && !self.router.blocked.contains(&k)
     }
     fn dial(&mut self, k: Key, relays: Relays) {
-        if self.links.values().any(|l| l.key == k && l.outbound)
+        if self
+            .links
+            .values()
+            .any(|l| l.key == k && l.kind == LinkKind::SearchDial)
             || self.router.peers.values().any(|p| p.key == k)
         {
             return;
@@ -166,7 +181,7 @@ impl Node {
         let pending = self
             .links
             .iter()
-            .filter(|(i, l)| l.outbound && !self.router.peers.contains_key(i))
+            .filter(|(i, l)| l.kind == LinkKind::SearchDial && !self.router.peers.contains_key(i))
             .count();
         if pending + self.router.peers.values().filter(|p| p.ultra).count()
             >= cfg.ultra_limit(self.router.ultra)
@@ -175,9 +190,55 @@ impl Node {
         }
         self.attach(k, Start::Dial(relays))
     }
+    fn direct_slot(&self, key: Key) -> bool {
+        let mut total = 0;
+        let mut peer = 0;
+        for link in self
+            .links
+            .values()
+            .filter(|l| l.kind == LinkKind::Direct && !l.task.is_finished())
+        {
+            total += 1;
+            peer += usize::from(link.key == key);
+        }
+        total < 16 && peer < 4
+    }
+    pub fn listen_direct(
+        &mut self,
+        protocol: impl Into<String>,
+        version: u8,
+    ) -> Result<DirectListener> {
+        self.listeners.register(protocol.into(), version)
+    }
+    pub(crate) fn start_direct(&mut self, key: Key, request: DirectRequest, reply: direct::Reply) {
+        self.attach(key, Start::Direct(request, reply))
+    }
+    pub async fn open_direct(&mut self, key: Key, request: DirectRequest) -> Result<Connection> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.start_direct(key, request, tx);
+        rx.await.context("DIRECT session closed")?
+    }
     fn attach(&mut self, k: Key, start: Start) {
         let cfg = self.profile.cfg();
-        if !self.allowed(k) || self.links.len() >= cfg.max_connections + 32 {
+        let kind = match start {
+            Start::Incoming(_) => LinkKind::Incoming,
+            Start::Dial(_) => LinkKind::SearchDial,
+            Start::Callback(_) => LinkKind::Callback,
+            Start::Direct(..) => LinkKind::Direct,
+        };
+        let allowed = self.allowed(k);
+        if !allowed
+            || self.links.len() >= cfg.max_connections + 32
+            || (kind == LinkKind::Direct && !self.direct_slot(k))
+        {
+            if let Start::Direct(_, reply) = start {
+                let error = if allowed {
+                    "no free DIRECT slots"
+                } else {
+                    "self or blocked key"
+                };
+                let _ = reply.send(Err(anyhow::anyhow!(error)));
+            }
             return;
         }
         let id = self.next;
@@ -198,9 +259,8 @@ impl Node {
             id,
             Link {
                 key: k,
-                outbound: matches!(start, Start::Dial(_)),
+                kind,
                 ultra: self.router.ultra,
-                callback: matches!(start, Start::Callback(_)),
                 task: tokio::spawn(session.run(
                     start,
                     self.net.clone(),
@@ -224,12 +284,15 @@ impl Node {
         if self.router.ultra && self.advertised != cap {
             self.advertised = cap;
             for p in self.router.peers.values() {
-                p.send(crate::session::hello(true, cap).to_vec());
+                p.send(crate::session::hello(true, cap));
             }
         }
     }
     fn drop_link(&mut self, id: u64) {
         self.links.remove(&id);
+        self.remove_peer(id);
+    }
+    fn remove_peer(&mut self, id: u64) {
         if self.router.peers.remove(&id).is_some() {
             self.refresh = self
                 .refresh
@@ -280,18 +343,29 @@ impl Node {
         let Some(link) = self.links.get(&id) else {
             return Ok(None);
         };
+        if link.kind == LinkKind::Closing && !matches!(event, SessionEvent::Closed(_)) {
+            return Ok(None);
+        }
         let k = link.key;
         match event {
             SessionEvent::Open {
-                ultra,
+                hello,
                 out,
                 table,
                 published,
-                capacity,
             } => {
                 ensure!(link.ultra == self.router.ultra, "role changed");
-                let mut p = Peer::new(id, k, ultra, link.outbound, table, out);
-                p.capacity = capacity;
+                let ultra = hello.ultra;
+                let mut p = Peer::new(
+                    id,
+                    k,
+                    ultra,
+                    link.kind == LinkKind::SearchDial,
+                    hello.software,
+                    table,
+                    out,
+                );
+                p.capacity = hello.capacity;
                 if ultra && published != self.router.aggregate {
                     p.update(&self.router.aggregate)?;
                 }
@@ -305,13 +379,22 @@ impl Node {
                 }
                 Ok(Some(Event::PeerConnected { id, key: k }))
             }
+            SessionEvent::Direct(request) => {
+                if self.direct_slot(k) {
+                    self.links.get_mut(&id).unwrap().kind = LinkKind::Direct;
+                    self.listeners.dispatch(request);
+                } else {
+                    let _ = request.reject(wire::BUSY);
+                }
+                Ok(None)
+            }
             SessionEvent::Callback(token, conn) => {
                 self.pushes.deliver(k, token, *conn);
                 Ok(None)
             }
             SessionEvent::Closed(error) => {
                 let ready = self.router.peers.contains_key(&id);
-                let outbound = link.outbound;
+                let outbound = link.kind == LinkKind::SearchDial;
                 self.drop_link(id);
                 Ok(if ready {
                     Some(Event::PeerDropped { id, reason: error })
@@ -329,16 +412,22 @@ impl Node {
                 }
                 Ok(None)
             }
-            SessionEvent::Capacity(cap) => {
+            SessionEvent::Capacity(hello) => {
                 if let Some(p) = self.router.peers.get_mut(&id) {
                     ensure!(p.allow_update(), "too many updates");
-                    p.capacity = cap;
+                    p.capacity = hello.capacity;
+                    p.software = hello.software;
                 }
                 Ok(None)
             }
-            SessionEvent::Packet(bytes) if bytes.first() == Some(&crate::wire::PUSH) => {
+            SessionEvent::Packet(bytes) if bytes.first() == Some(&wire::PUSH) => {
                 if let Some((requester, token)) = self.router.receive_push(id, &bytes)?
-                    && self.links.values().filter(|l| l.callback).count() < 8
+                    && self
+                        .links
+                        .values()
+                        .filter(|l| l.kind == LinkKind::Callback)
+                        .count()
+                        < 8
                 {
                     self.attach(requester, Start::Callback(token));
                 }
@@ -369,10 +458,22 @@ impl Node {
             let Ok((id, event)) = self.events.try_recv() else {
                 break;
             };
+            let routed = matches!(event, SessionEvent::Packet(_));
             match self.event(id, event) {
                 Ok(Some(s)) => messages.push(s),
                 Err(e) => {
-                    self.drop_link(id);
+                    // Payload validation can fail in the router. Stop routing
+                    // immediately and let the writer finish its final frame.
+                    if routed
+                        && let Some(peer) = self.router.peers.get(&id)
+                        && let Some(link) = self.links.get_mut(&id)
+                        && peer.send(wire::PeerError::from(wire::MALFORMED).encode())
+                    {
+                        link.kind = LinkKind::Closing;
+                        self.remove_peer(id);
+                    } else {
+                        self.drop_link(id);
+                    }
                     messages.push(Event::PeerDropped {
                         id,
                         reason: Some(e.to_string()),
@@ -423,7 +524,7 @@ impl Node {
                     }
                     bootstrap = empty
                         && self.router.peers.is_empty()
-                        && !self.links.values().any(|l| l.outbound);
+                        && !self.links.values().any(|l| l.kind == LinkKind::SearchDial);
                 }
                 Ok(None) => {}
                 Err(e) => {

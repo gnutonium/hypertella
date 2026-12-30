@@ -55,6 +55,7 @@ pub struct Peer {
     pub outbound: bool,
     pub table: Table,
     pub capacity: Capacity,
+    pub software: wire::Software,
     out: mpsc::Sender<Vec<u8>>,
     queries: Bucket,
     updates: Bucket,
@@ -65,6 +66,7 @@ impl Peer {
         key: Key,
         ultra: bool,
         outbound: bool,
+        software: wire::Software,
         table: Table,
         out: mpsc::Sender<Vec<u8>>,
     ) -> Self {
@@ -73,6 +75,7 @@ impl Peer {
             key,
             ultra,
             outbound,
+            software,
             table,
             out,
             capacity: Capacity::default(),
@@ -307,6 +310,7 @@ impl Router {
                 hops: 0,
                 budget,
                 data: &q.encode(),
+                extensions: Default::default(),
             },
         );
         let s = &mut self.searches[index];
@@ -352,6 +356,7 @@ impl Router {
                 ttl: if peer.ultra { ttl } else { 1 },
                 hops,
                 budget,
+                extensions: p.extensions.clone(),
                 ..p
             };
             if (from.is_none() || self.forward.allow()) && peer.send(packet.encode()) {
@@ -405,6 +410,7 @@ impl Router {
                         hops: 0,
                         budget: 0,
                         data: &wire::hits(self.local, &hits),
+                        extensions: Default::default(),
                     }
                     .encode(),
                 )
@@ -509,8 +515,18 @@ mod tests {
         let (tx, rx) = mpsc::channel(32);
         let mut table = Table::default();
         table.add(word);
-        r.peers
-            .insert(id, Peer::new(id, [id as u8; 32], ultra, true, table, tx));
+        r.peers.insert(
+            id,
+            Peer::new(
+                id,
+                [id as u8; 32],
+                ultra,
+                true,
+                wire::LOCAL_SOFTWARE,
+                table,
+                tx,
+            ),
+        );
         rx
     }
     fn query(id: u8, ttl: u8, budget: u16) -> Vec<u8> {
@@ -521,8 +537,45 @@ mod tests {
             ttl,
             budget,
             data: &Query::new("kittens").unwrap().encode(),
+            extensions: Default::default(),
         }
         .encode()
+    }
+    #[test]
+    fn forwards_unknown_entries_verbatim_in_both_directions() -> Result<()> {
+        let mut hub = router(true);
+        let mut origin = add(&mut hub, 1, false, "");
+        let mut source = add(&mut hub, 2, false, "kittens");
+        let original = query(7, 2, 15);
+        let mut p = wire::packet(&original)?;
+        p.extensions.insert("z", &[0, 255])?;
+        p.extensions.insert("A", &[])?;
+        hub.receive(1, &p.encode())?;
+        let forwarded = source.try_recv()?;
+        let q = wire::packet(&forwarded)?;
+        assert_eq!((q.ttl, q.hops, q.budget), (1, 1, 1));
+        assert_eq!(q.extensions, p.extensions);
+        let file = Offer {
+            file_size: 1,
+            file_name: "kittens".into(),
+            sha256: [0; 32],
+        };
+        let reply = Packet {
+            kind: HIT,
+            id: p.id,
+            hops: 0,
+            ttl: 2,
+            budget: 0,
+            data: &wire::hits([2; 32], &[&file]),
+            extensions: wire::Extensions::parse(b"\x01\0X\x11\0x\x00")?,
+        };
+        hub.receive(2, &reply.encode())?;
+        let returned = origin.try_recv()?;
+        let hit = wire::packet(&returned)?;
+        assert_eq!((hit.ttl, hit.hops), (1, 1));
+        assert_eq!(hit.extensions, reply.extensions);
+        assert_eq!(hit.data, reply.data);
+        Ok(())
     }
     #[test]
     fn short_terms_do_not_filter_five_byte_routes() {

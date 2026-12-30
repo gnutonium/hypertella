@@ -99,7 +99,7 @@ impl Desktop {
                 ("Size", 110.),
                 ("Sources", 80.),
                 ("Offers", 70.),
-                ("First source", -1.),
+                ("From", -1.),
             ],
             ui.available_height(),
             empty,

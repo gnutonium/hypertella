@@ -11,7 +11,7 @@ hypertella = { path = "../hypertella", default-features = false }
 
 ## Open a profile
 
-Give each running client its own profile and data directory. **The downloads folder is shared**, including completed downloads. Check the folder before connecting. The profile contains a private identity seed.
+A profile stores the client’s settings, private identity seed and saved peers. Give each running client its own profile and data directory. **The downloads folder is shared**, including completed downloads. Check the folder before connecting.
 
 This example creates a profile on first use and prints the client's current role. Peer discovery and the first scan continue after `Client::open` returns.
 
@@ -30,7 +30,7 @@ Use `.wait()` on a blocking thread. In async code, await the request directly wi
 
 ## Configure a new client
 
-The default client uses automatic role selection and public HyperDHT discovery. For a low-memory device, you can keep the client in leaf mode and limit it to one active download.
+`Config` sets how a client discovers peers, chooses a role and manages downloads. The default client uses automatic role selection and public HyperDHT discovery. For a low-memory device, you can keep the client in leaf mode and limit it to one active download.
 
 ```no_run
 use hypertella::{Client, Config, Mode, Profile, Result};
@@ -53,7 +53,7 @@ The example preserves existing settings. Calling `Profile::configure` on an exis
 
 ## Poll from a GUI
 
-A command returns a `Request<T>`. Submit it once, store it between frames and poll it with `try_recv()`. For example, initialize `pending` with `Some(client.status())` and call this function on each frame.
+A GUI can poll a pending command for its reply without blocking the rendering loop. Submit the command once, store the returned `Request<T>` between frames and poll it with `try_recv()`. For example, initialize `pending` with `Some(client.status())` and call this function on each frame.
 
 ```rust
 use hypertella::{Request, Result, Status};
@@ -73,6 +73,8 @@ Read notifications with `client.try_event()?` until it returns `None` or you rea
 
 ## Search and download
 
+A search finds peers offering a file, and a download job tracks the transfer from one or more of those peers.
+
 1. Wait for a peer connection. Submit `client.search("trumpet")` and keep the search number from the reply. On `Event::Results` for that number, refresh with `client.grouped_results(number)`. Each group has an ordered list of offers and a distinct source count. Use `client.results(number)` for the flat list. For a direct listing, use `client.resolve("p1")` to look up a connected peer’s key, then pass the key to `client.browse(key)`. The reply contains a search number for the listing.
 2. Submit `client.download(hit.result_no, None)` for a selected result. The reply gives a job ID. `None` selects the shared downloads folder. Close the search with `client.clear_search(number)` when you no longer need the results. Downloads continue independently.
 3. Handle `Event::Download` for status updates. Poll `client.download_summaries()` for progress and source counts. Use `client.job(&id)` for one job’s full source history or `client.downloads()` for every job with its sources. Use `pause` and `resume` with a job ID. **Removing a job deletes any unfinished file.**
@@ -82,3 +84,57 @@ Read notifications with `client.try_event()?` until it returns `None` or you rea
 Use `client.uploads()` for active uploads and the last 100 finished GET requests in this session. Each row identifies the requesting peer, the local file, the requested range and the bytes written to the stream. `UploadState::Acknowledged` indicates transport receipt. Neither this nor `UploadState::Sent` confirms remote verification. `client.status()` includes `active_uploads` and the session counter `uploads_started`.
 
 For local files, `client.shares()` returns a read-only snapshot of the catalog. Refresh it after `Event::ScanComplete` and release old snapshots to free their memory.
+
+## Identify a search peer
+
+`client.peers()` lists each connected search peer by its authenticated public key (`peer.key`). Each entry also includes the software identity the peer reports in HELLO. Read `software.vendor` for the four printable ASCII bytes and `software.version` for the major, minor and patch bytes.
+
+## Open an application stream
+
+DIRECT opens a fresh encrypted stream to a known public key. Either peer can initiate it, including two leaves with no search links. Keep the client running while using its streams.
+
+The receiving application registers an exact, case-sensitive protocol name and version. Wait for a request with `recv().await` or poll with `try_recv()`. Check the peer key and any initialization entries before accepting.
+
+```no_run
+use hypertella::{Client, Key, PeerError, Result, wire};
+
+async fn listen(client: &Client, allowed: Key) -> Result<()> {
+    let mut listener = client.listen_direct("echo", 1).await?;
+    while let Some(incoming) = listener.recv().await {
+        if incoming.expired() {
+            continue;
+        }
+        if incoming.peer != allowed {
+            incoming.reject(PeerError::new(wire::DENIED, "Invitation required")?)?;
+            continue;
+        }
+        let mut connection = incoming.accept().await?;
+        if let Some(message) = connection.stream.read().await? {
+            connection.stream.write(&message).await?;
+        }
+        connection.stream.shutdown().await?;
+    }
+    Ok(())
+}
+```
+
+On the initiating side, the request completes when the peer accepts. The two applications can then exchange their own messages. Each nonempty write produces one message for the remote reader.
+
+```no_run
+use hypertella::{Client, DirectRequest, Key, Result};
+
+async fn echo(client: &Client, peer: Key) -> Result<()> {
+    let mut request = DirectRequest::new("echo", 1)?;
+    request.insert("tag", b"example")?;
+    let mut connection = client.open_direct(peer, request).await?;
+    connection.stream.write(b"hello").await?;
+    let reply = connection.stream.read().await?;
+    assert_eq!(reply.as_deref(), Some(&b"hello"[..]));
+    connection.stream.shutdown().await?;
+    Ok(())
+}
+```
+
+Read an initialization value with `incoming.request.extensions().get("tag")`. To handle a remote rejection, use `error.downcast_ref::<PeerError>()` and check `code`. A `wire::BUSY` reply indicates a temporary limit. The optional `explanation()` is peer-supplied text.
+
+The client allows up to 16 pending or active DIRECT sessions, including up to four per peer. A listener queues up to eight requests. The connection timeout bounds negotiation. Apply your own message limits and idle deadlines after acceptance. Dropping a pending request declines it. Dropping the listener ends its registration. Blocking the peer or stopping the client ends its streams.

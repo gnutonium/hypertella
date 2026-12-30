@@ -110,6 +110,12 @@ async fn two_clients_search_browse_and_download() -> Result<()> {
         while !matches!(player.event().await?, Event::PeerConnected { .. }) {}
         let peer = &player.peers().await?[0];
         assert_eq!(peer.key, source.public_key());
+        assert_eq!(peer.software.vendor, *b"HYPR");
+        let [major, minor, patch] = peer.software.version;
+        assert_eq!(
+            format!("{major}.{minor}.{patch}"),
+            env!("CARGO_PKG_VERSION")
+        );
         assert_eq!(player.resolve(format!("p{}", peer.id)).await?, peer.key);
         assert_eq!(player.resolve(hex::encode(peer.key)).await?, peer.key);
         assert!(player.resolve("p0").await.is_err());
@@ -490,4 +496,85 @@ async fn wait_for_completion(client: &Client, id: &str) -> Result<hypertella::Jo
             _ => tokio::time::sleep(Duration::from_millis(25)).await,
         }
     }
+}
+
+#[tokio::test]
+async fn direct_between_leaves_without_search_links() -> Result<()> {
+    use hypertella::{DirectRequest, PeerError, wire};
+    use peeroxide_dht::hyperdht::{HyperDhtConfig, spawn};
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let runtime = libudx::UdxRuntime::new()?;
+        let mut cfg = HyperDhtConfig::default();
+        cfg.dht.host = "127.0.0.1".into();
+        cfg.dht.firewalled = false;
+        let (_, root, _) = spawn(&runtime, cfg).await?;
+        let local = format!("127.0.0.1:{}", root.local_port().await?);
+        let tmp = tempfile::tempdir()?;
+        let start = |name: &str| {
+            Client::start(Profile::configure(
+                &tmp.path().join(name).join("settings.json"),
+                Config {
+                    mode: Mode::Leaf,
+                    bootstrap: Some(vec![local.clone()]),
+                    connect_timeout_ms: 4000,
+                    ..Config::default()
+                },
+            )?)
+        };
+        let mut receiver = start("receiver")?;
+        let key = receiver.public_key();
+        let mut listener = receiver.listen_direct("echo", 1).await?;
+        assert!(receiver.listen_direct("echo", 1).await.is_err());
+        while !matches!(receiver.event().await?, Event::ScanComplete { .. }) {}
+        let sender = start("sender")?;
+        for (name, version, code) in [
+            ("Echo", 1, wire::UNSUPPORTED),
+            ("echo", 2, wire::UNSUPPORTED_VERSION),
+        ] {
+            let error = sender
+                .open_direct(key, DirectRequest::new(name, version)?)
+                .await
+                .unwrap_err();
+            assert_eq!(error.downcast::<PeerError>()?.code, code);
+        }
+
+        let mut request = DirectRequest::new("echo", 1)?;
+        request.insert("test", &[0, 255])?;
+        let opening = sender.open_direct(key, request.clone());
+        let incoming = listener.recv().await.unwrap();
+        assert_eq!(incoming.peer, sender.public_key());
+        assert_eq!(incoming.request, request);
+        let refusal = PeerError::new(wire::DENIED, "Declined ✓")?;
+        incoming.reject(refusal.clone())?;
+        assert_eq!(opening.await.unwrap_err().downcast::<PeerError>()?, refusal);
+
+        let mut opening = sender.open_direct(key, request.clone());
+        let incoming = listener.recv().await.unwrap();
+        assert!(opening.try_recv().is_none());
+        let mut server = incoming.accept().await?;
+        let mut client = opening.await?;
+        assert_eq!(client.remote_public_key, key);
+        assert_eq!(server.remote_public_key, sender.public_key());
+        // Both directions now carry application messages, including bytes
+        // that would have been interpreted as ERROR during negotiation.
+        client.stream.write(&[8, 0, 0, 4]).await?;
+        server.stream.write(b"x").await?;
+        assert_eq!(server.stream.read().await?.unwrap(), [8, 0, 0, 4]);
+        assert_eq!(client.stream.read().await?.unwrap(), b"x");
+        assert!(sender.peers().await?.is_empty());
+        assert!(receiver.peers().await?.is_empty());
+
+        drop(listener);
+        let error = sender.open_direct(key, request.clone()).await.unwrap_err();
+        assert_eq!(error.downcast::<PeerError>()?.code, wire::UNSUPPORTED);
+        let handle = client.stream.get_ref().handle();
+        sender.block(key).await?;
+        handle.closed().await;
+        assert!(sender.open_direct(key, request).await.is_err());
+        sender.shutdown()?;
+        receiver.shutdown()?;
+        root.destroy().await?;
+        Ok(())
+    })
+    .await?
 }

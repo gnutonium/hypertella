@@ -113,7 +113,15 @@ mod tests {
         assert!(e.change_due(&r, later, false, plenty));
         for id in 1..=3 {
             let (out, _) = tokio::sync::mpsc::channel(1);
-            let mut p = Peer::new(id, [id as u8; 32], true, true, Default::default(), out);
+            let mut p = Peer::new(
+                id,
+                [id as u8; 32],
+                true,
+                true,
+                crate::wire::LOCAL_SOFTWARE,
+                Default::default(),
+                out,
+            );
             p.capacity.leaves = 10;
             r.peers.insert(id, p);
         }
@@ -141,7 +149,15 @@ mod tests {
         let (out, _) = tokio::sync::mpsc::channel(1);
         r.peers.insert(
             4,
-            Peer::new(4, [4; 32], true, true, Default::default(), out),
+            Peer::new(
+                4,
+                [4; 32],
+                true,
+                true,
+                crate::wire::LOCAL_SOFTWARE,
+                Default::default(),
+                out,
+            ),
         );
         assert!(replacement(&r, &cfg).is_some());
         r.peers.get_mut(&1).unwrap().ultra = false;

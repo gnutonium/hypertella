@@ -1,6 +1,10 @@
 //! One message per encrypted stream frame. All integers are little endian.
+mod error;
+mod frame;
 use crate::{qrp, transport::Key};
 use anyhow::{Context, Result, ensure};
+pub use error::*;
+pub use frame::*;
 use peeroxide_dht::{
     crypto::{sign_detached, verify_detached},
     hyperdht::KeyPair,
@@ -15,6 +19,7 @@ pub const GET: u8 = 6;
 pub const DATA: u8 = 7;
 pub const ERROR: u8 = 8;
 pub const PUSH: u8 = 9;
+pub const DIRECT: u8 = 10;
 pub const VERSION: u8 = 1;
 pub const MAX_HOPS: u8 = 4;
 pub const MAX_HITS: usize = 50;
@@ -32,6 +37,29 @@ pub fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
     Ok(*v)
 }
 
+/// Software identity reported by a peer in HELLO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Software {
+    pub vendor: [u8; 4],
+    pub version: [u8; 3],
+}
+
+const fn version_byte(component: &str) -> u8 {
+    match u8::from_str_radix(component, 10) {
+        Ok(n) => n,
+        Err(_) => panic!("client version component exceeds one byte"),
+    }
+}
+
+pub const LOCAL_SOFTWARE: Software = Software {
+    vendor: *b"HYPR",
+    version: [
+        version_byte(env!("CARGO_PKG_VERSION_MAJOR")),
+        version_byte(env!("CARGO_PKG_VERSION_MINOR")),
+        version_byte(env!("CARGO_PKG_VERSION_PATCH")),
+    ],
+};
+
 pub struct Packet<'a> {
     pub id: Id,
     pub kind: u8,
@@ -39,37 +67,49 @@ pub struct Packet<'a> {
     pub hops: u8,
     pub budget: u16,
     pub data: &'a [u8],
+    pub extensions: Extensions<'a>,
 }
 impl Packet<'_> {
     pub fn encode(&self) -> Vec<u8> {
-        let mut frame = vec![self.kind, self.ttl, self.hops];
-        frame.extend(self.id);
-        if self.kind == QUERY {
-            frame.extend(self.budget.to_le_bytes())
-        }
-        frame.extend(self.data);
-        frame
+        let budget = self.budget.to_le_bytes();
+        let credits = if self.kind == QUERY { &budget[..] } else { &[] };
+        self.extensions.encode_parts(
+            self.kind,
+            &[&[self.ttl, self.hops], &self.id, credits, self.data],
+        )
     }
 }
-pub fn packet(mut buf: &[u8]) -> Result<Packet<'_>> {
-    let [kind, ttl, hops] = take(&mut buf)?;
+pub fn packet(bytes: &[u8]) -> Result<Packet<'_>> {
+    routed(Frame::parse(bytes)?)
+}
+
+pub(crate) fn routed(frame: Frame<'_>) -> Result<Packet<'_>> {
+    let Frame {
+        kind,
+        mut payload,
+        extensions,
+    } = frame;
+    let [ttl, hops] = take(&mut payload)?;
     ensure!(
         ttl > 0 && ttl.saturating_add(hops) <= MAX_HOPS,
         "bad hop count"
     );
-    let id = take(&mut buf)?;
+    let id = take(&mut payload)?;
     let budget = if kind == QUERY {
-        let b = u16::from_le_bytes(take(&mut buf)?);
+        let b = u16::from_le_bytes(take(&mut payload)?);
         ensure!(
-            (1..=MAX_BUDGET).contains(&b) && buf.len() <= 2049,
+            (1..=MAX_BUDGET).contains(&b) && payload.len() <= 2049,
             "bad query"
         );
         b
     } else if kind == PUSH {
-        ensure!(buf.len() == Push::LEN, "bad push");
+        ensure!(payload.len() == Push::LEN, "bad push");
         0
     } else {
-        ensure!(kind == HIT && buf.len() <= 33 + 1066 * MAX_HITS, "bad hit");
+        ensure!(
+            kind == HIT && payload.len() <= 33 + 1066 * MAX_HITS,
+            "bad hit"
+        );
         0
     };
     Ok(Packet {
@@ -78,7 +118,8 @@ pub fn packet(mut buf: &[u8]) -> Result<Packet<'_>> {
         ttl,
         hops,
         budget,
-        data: buf,
+        data: payload,
+        extensions,
     })
 }
 
@@ -237,7 +278,14 @@ mod tests {
         let requester =
             hex::decode("ef9534dba6d97eeeee71117866b19f48359d4cda779b88eb210b647460df0673")
                 .unwrap();
-        let mut frame = [&[PUSH, 4, 0][..], &id, &[0x42; 32], &requester, &signature].concat();
+        let mut frame = [
+            &[PUSH, 0, 0, 4, 0][..],
+            &id,
+            &[0x42; 32],
+            &requester,
+            &signature,
+        ]
+        .concat();
         let p = packet(&frame).unwrap();
         let mut push = Push::parse(p.data).unwrap();
         assert!(push.verify(p.id));
@@ -247,6 +295,17 @@ mod tests {
         assert!(packet(&frame[..frame.len() - 1]).is_err());
         frame.push(0);
         assert!(packet(&frame).is_err());
+    }
+
+    #[test]
+    fn query_vector() -> Result<()> {
+        let bytes = hex::decode("0300000200000102030405060708090a0b0c0d0e0f4000006e6565646c65")?;
+        let p = packet(&bytes)?;
+        assert_eq!(p.id, std::array::from_fn(|i| i as u8));
+        assert_eq!((p.ttl, p.hops, p.budget), (2, 0, 64));
+        assert_eq!(Query::parse(p.data)?.text, "needle");
+        assert_eq!(p.encode(), bytes);
+        Ok(())
     }
 
     #[test]
@@ -261,13 +320,14 @@ mod tests {
             hops: 1,
             budget: 256,
             data: &q.encode(),
+            extensions: Extensions::default(),
         }
         .encode();
         assert_eq!(packet(&v).unwrap().budget, 256);
-        v[2] = 2;
+        v[4] = 2;
         assert!(packet(&v).is_err());
-        v[2] = 1;
-        v[19] = 1;
+        v[4] = 1;
+        v[21] = 1;
         assert!(packet(&v).is_err());
         let f = Offer {
             file_name: "猫.iso".into(),
