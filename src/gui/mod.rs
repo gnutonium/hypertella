@@ -1,4 +1,5 @@
 //! Desktop shell. The client runs only after Start and shuts down before exit.
+mod brand;
 mod fonts;
 mod panels;
 #[cfg(target_os = "linux")]
@@ -7,6 +8,7 @@ mod widgets;
 mod worker;
 
 use anyhow::{Context as _, Result};
+use brand::*;
 use eframe::egui::{self, *};
 use egui_file_dialog::FileDialog;
 use std::{
@@ -64,7 +66,7 @@ pub fn launch(file: Option<PathBuf>) -> Result<()> {
         viewport: ViewportBuilder::default()
             .with_inner_size([1000., 660.])
             .with_min_inner_size([800., 500.])
-            .with_icon(icon()),
+            .with_icon(icon(96)),
         ..Default::default()
     };
     let (tx, commands) = mpsc::sync_channel(32);
@@ -274,9 +276,14 @@ impl Desktop {
             ui.label(RichText::new("Hypertella").size(22.).strong());
             ui.add_space(9.);
             let online = self.online();
-            let color = if online { ACCENT } else { MUTED };
-            let (dot, _) = ui.allocate_exact_size(Vec2::splat(9.), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 4., color);
+            let color = if online { SUCCESS } else { MUTED };
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(11.), Sense::hover());
+            ui.painter().circle(
+                dot.center(),
+                4.5,
+                if online { MINT } else { WHITE },
+                (1.5, color),
+            );
             ui.colored_label(color, if online { "Online" } else { "Offline" });
             if let Some(s) = &self.state.status {
                 let peers = s.ultrapeers + s.leaves;
@@ -290,7 +297,12 @@ impl Desktop {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let enabled = !self.busy && !self.info.path.as_os_str().is_empty() && !self.dirty();
-                if primary(ui, if online { "Stop" } else { "Start" }, enabled) {
+                let clicked = if online {
+                    action_button(ui, "Stop", enabled, CORAL, INK)
+                } else {
+                    primary(ui, "Start", enabled)
+                };
+                if clicked {
                     self.send(if online {
                         Action::Stop
                     } else {
@@ -493,7 +505,7 @@ impl eframe::App for Desktop {
             self.send(Action::Save);
         }
         TopBottomPanel::top("header")
-            .frame(Frame::new().fill(BG).inner_margin(Margin {
+            .frame(Frame::new().fill(PAPER).inner_margin(Margin {
                 left: 16,
                 right: 16,
                 top: 12,
@@ -501,7 +513,11 @@ impl eframe::App for Desktop {
             }))
             .show(ctx, |ui| self.header(ui));
         TopBottomPanel::bottom("status")
-            .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(16, 6)))
+            .frame(
+                Frame::new()
+                    .fill(PAPER)
+                    .inner_margin(Margin::symmetric(16, 6)),
+            )
             .show(ctx, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Refresh").clicked() {
@@ -527,7 +543,7 @@ impl eframe::App for Desktop {
                 });
             });
         CentralPanel::default()
-            .frame(Frame::new().fill(Color32::WHITE).inner_margin(16))
+            .frame(Frame::new().fill(WHITE).inner_margin(16))
             .show(ctx, |ui| {
                 ui.add_enabled_ui(!self.busy, |ui| match self.tab {
                     Tab::Search => self.search(ui),

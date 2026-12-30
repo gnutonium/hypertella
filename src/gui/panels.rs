@@ -390,7 +390,7 @@ impl Desktop {
             ui.checkbox(&mut self.follow, "Follow events");
         });
         Frame::new()
-            .fill(Color32::from_rgb(26, 46, 60))
+            .fill(INK)
             .inner_margin(10)
             .corner_radius(3)
             .show(ui, |ui| {
@@ -399,11 +399,7 @@ impl Desktop {
                     .stick_to_bottom(self.follow)
                     .show(ui, |ui| {
                         for line in &self.state.log {
-                            ui.label(
-                                RichText::new(line)
-                                    .monospace()
-                                    .color(Color32::from_rgb(222, 239, 242)),
-                            );
+                            ui.label(RichText::new(line).monospace().color(PAPER));
                         }
                     });
             });
