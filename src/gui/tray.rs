@@ -1,11 +1,10 @@
 //! XEmbed notification area. Hide only while the panel hosts our icon.
-use super::brand;
+use super::widgets::mark;
 use anyhow::{Result, ensure};
 use eframe::egui::{Context, ViewportCommand};
 use std::time::{Duration, Instant};
 use x11rb::{
     connection::Connection,
-    image::{Image, PixelLayout},
     protocol::{Event, xproto::*},
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
@@ -56,7 +55,6 @@ struct Panel {
     conn: RustConnection,
     icon: Window,
     gc: Gcontext,
-    layout: PixelLayout,
     docked: bool,
     hidden: bool,
     root: Window,
@@ -75,13 +73,6 @@ impl Panel {
         let selection = atom(&format!("_NET_SYSTEM_TRAY_S{index}"))?;
         let owner = conn.get_selection_owner(selection)?.reply()?.owner;
         ensure!(owner != 0, "No tray");
-        let visual = screen
-            .allowed_depths
-            .iter()
-            .flat_map(|d| &d.visuals)
-            .find(|v| v.visual_id == screen.root_visual)
-            .ok_or_else(|| anyhow::anyhow!("Missing X11 root visual"))?;
-        let layout = PixelLayout::from_visual_type(*visual)?;
         let icon = conn.generate_id()?;
         let events = EventMask::BUTTON_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY;
         conn.create_window(
@@ -96,7 +87,7 @@ impl Panel {
             WindowClass::INPUT_OUTPUT,
             screen.root_visual,
             &CreateWindowAux::new()
-                .background_pixel(pixel(layout, brand::PAPER.to_array()))
+                .background_pixel(0x006f68)
                 .event_mask(events),
         )?;
         // GtkSocket uses these hints when allocating space for an embedded icon.
@@ -116,7 +107,7 @@ impl Panel {
             b"Hypertella",
         )?;
         let gc = conn.generate_id()?;
-        conn.create_gc(gc, icon, &CreateGCAux::new())?;
+        conn.create_gc(gc, icon, &CreateGCAux::new().foreground(screen.white_pixel))?;
         let event = ClientMessageEvent::new(
             32,
             owner,
@@ -131,7 +122,6 @@ impl Panel {
             conn,
             icon,
             gc,
-            layout,
             docked: false,
             hidden: false,
             root,
@@ -141,21 +131,6 @@ impl Panel {
     }
     fn docked(&self) -> bool {
         self.docked && self.visible
-    }
-    fn draw(&self) -> Result<()> {
-        let size = self.conn.get_geometry(self.icon)?.reply()?;
-        let side = size.width.min(size.height).min(128);
-        let mut image = Image::allocate_native(side, side, size.depth, self.conn.setup())?;
-        let icon = brand::icon(side);
-        for (i, &rgba) in icon.rgba.as_chunks::<4>().0.iter().enumerate() {
-            let i = i as u16;
-            image.put_pixel(i % side, i / side, pixel(self.layout, rgba));
-        }
-        let x = ((size.width - side) / 2) as i16;
-        let y = ((size.height - side) / 2) as i16;
-        image.put(&self.conn, self.icon, self.gc, x, y)?;
-        self.conn.flush()?;
-        Ok(())
     }
     // XFCE can keep an embedded tray icon mapped far outside the screen.
     fn accessible(&self) -> Result<bool> {
@@ -194,7 +169,25 @@ impl Panel {
         let mut clicked = false;
         while let Some(event) = self.conn.poll_for_event()? {
             match event {
-                Event::Expose(e) if e.count == 0 => self.draw()?,
+                Event::Expose(_) => {
+                    let size = self.conn.get_geometry(self.icon)?.reply()?;
+                    let w = size.width.min(128);
+                    let h = size.height.min(128);
+                    let mut points = Vec::new();
+                    for y in 0..h {
+                        for x in 0..w {
+                            if mark((32 * x / w).into(), (32 * y / h).into()) {
+                                points.push(Point {
+                                    x: x as i16,
+                                    y: y as i16,
+                                });
+                            }
+                        }
+                    }
+                    self.conn
+                        .poly_point(CoordMode::ORIGIN, self.icon, self.gc, &points)?;
+                    self.conn.flush()?;
+                }
                 Event::MapNotify(_) => {
                     self.docked = true;
                     self.next_check = Instant::now();
@@ -249,9 +242,4 @@ impl Panel {
         }
         Ok(())
     }
-}
-
-fn pixel(layout: PixelLayout, rgba: [u8; 4]) -> u32 {
-    let [r, g, b, _] = rgba.map(|v| u16::from(v) * 257);
-    layout.encode((r, g, b))
 }

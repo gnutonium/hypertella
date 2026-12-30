@@ -1,8 +1,14 @@
-use super::{brand::*, worker::Row};
+use super::worker::Row;
 use eframe::egui::*;
 
-const HOVER: Color32 = Color32::from_rgb(0xef, 0xf3, 0xff);
-const STRIPE: Color32 = Color32::from_rgb(0xfd, 0xfa, 0xf3);
+pub const BG: Color32 = Color32::from_rgb(241, 245, 248);
+pub const BORDER: Color32 = Color32::from_rgb(196, 207, 216);
+pub const ACCENT: Color32 = Color32::from_rgb(0, 111, 104);
+pub const MUTED: Color32 = Color32::from_rgb(77, 99, 116);
+pub const ERROR: Color32 = Color32::from_rgb(168, 46, 30);
+const INK: Color32 = Color32::from_rgb(28, 47, 63);
+const SELECTED: Color32 = Color32::from_rgb(214, 241, 237);
+const WHITE: Color32 = Color32::WHITE;
 
 pub fn configure(ctx: &Context) {
     ctx.set_theme(Theme::Light);
@@ -10,65 +16,62 @@ pub fn configure(ctx: &Context) {
         s.spacing.item_spacing = vec2(8., 8.);
         s.spacing.button_padding = vec2(12., 6.);
         s.spacing.interact_size.y = 30.;
-        let v = &mut s.visuals;
-        v.override_text_color = Some(INK);
-        v.weak_text_color = Some(MUTED);
-        v.disabled_alpha = 0.65;
-        v.panel_fill = WHITE;
-        v.window_fill = PAPER;
-        v.window_stroke = Stroke::new(1., BORDER);
-        v.extreme_bg_color = WHITE;
-        v.code_bg_color = SELECTED;
-        v.hyperlink_color = BLUE;
-        v.error_fg_color = ERROR;
-        v.selection.bg_fill = SELECTED;
-        v.selection.stroke.color = BLUE;
-        v.text_cursor.stroke.color = BLUE;
-        let w = &mut v.widgets;
-        w.noninteractive.fg_stroke.color = INK;
-        w.noninteractive.bg_stroke.color = BORDER;
-        for (state, fill, border) in [
-            (&mut w.inactive, WHITE, BORDER),
-            (&mut w.hovered, HOVER, BLUE),
-            (&mut w.active, SELECTED, BLUE),
-            (&mut w.open, SELECTED, BLUE),
-        ] {
-            state.bg_fill = fill;
-            state.weak_bg_fill = fill;
-            state.bg_stroke = Stroke::new(1., border);
-            state.fg_stroke.color = INK;
-            state.corner_radius = CornerRadius::same(5);
-        }
+        s.visuals.override_text_color = Some(INK);
+        s.visuals.widgets.inactive.weak_bg_fill = BG;
+        s.visuals.widgets.inactive.bg_stroke = Stroke::new(1., BORDER);
+        s.visuals.widgets.hovered.weak_bg_fill = SELECTED;
+        s.visuals.widgets.hovered.bg_stroke = Stroke::new(1., ACCENT);
+        s.visuals.selection.bg_fill = Color32::from_rgb(174, 222, 218);
         for style in [TextStyle::Body, TextStyle::Button] {
             s.text_styles.insert(style, FontId::proportional(14.));
         }
     });
 }
 
+// A small linked H shared by the desktop icon and title.
+pub fn mark(x: i32, y: i32) -> bool {
+    let dx = (x - 16).abs();
+    let dy = (y - 16).abs();
+    ((6..=8).contains(&dx) && dy <= 8)
+        || (dx <= 7 && dy <= 1)
+        || (dx - 7).pow(2) + (dy - 8).pow(2) <= 10
+}
+pub fn icon() -> IconData {
+    let mut rgba = Vec::new();
+    for y in 0..32 {
+        for x in 0..32 {
+            rgba.extend(if mark(x, y) { WHITE } else { ACCENT }.to_array());
+        }
+    }
+    IconData {
+        rgba,
+        width: 32,
+        height: 32,
+    }
+}
+pub fn logo(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
+    let p = ui.painter();
+    let c = r.center();
+    p.rect_filled(r, 6., ACCENT);
+    let white = Stroke::new(2.4, WHITE);
+    p.line_segment([c - vec2(6., 0.), c + vec2(6., 0.)], white);
+    for x in [-6., 6.] {
+        let ends = [c + vec2(x, -7.), c + vec2(x, 7.)];
+        p.line_segment(ends, white);
+        for pt in ends {
+            p.circle_filled(pt, 3., WHITE);
+        }
+    }
+}
 pub fn button(ui: &mut Ui, label: &str, enabled: bool) -> bool {
     ui.add_enabled(enabled, Button::new(label)).clicked()
 }
 pub fn primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
-    action_button(ui, label, enabled, BLUE, WHITE)
-}
-
-pub fn action_button(
-    ui: &mut Ui,
-    label: &str,
-    enabled: bool,
-    fill: Color32,
-    text: Color32,
-) -> bool {
-    let (fill, text, border) = if enabled && ui.is_enabled() {
-        (fill, text, INK)
-    } else {
-        (SELECTED, INK, BORDER)
-    };
     ui.add_enabled(
         enabled,
-        Button::new(RichText::new(label).color(text).strong())
-            .fill(fill)
-            .stroke((1., border))
+        Button::new(RichText::new(label).color(WHITE))
+            .fill(ACCENT)
             .min_size(vec2(80., 30.)),
     )
     .clicked()
@@ -86,11 +89,11 @@ pub fn field(ui: &mut Ui, value: &mut String, hint: &str, reserve: f32) -> bool 
 pub fn tab_button(ui: &mut Ui, label: &str, active: bool, width: f32) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(width, 32.), Sense::click());
     let color = if active {
-        YELLOW
+        WHITE
     } else if response.hovered() {
         SELECTED
     } else {
-        WHITE
+        Color32::from_rgb(229, 235, 240)
     };
     let p = ui.painter();
     p.rect(
@@ -102,18 +105,25 @@ pub fn tab_button(ui: &mut Ui, label: &str, active: bool, width: f32) -> bool {
             se: 0,
         },
         color,
-        (1., if active { INK } else { BORDER }),
+        (1., BORDER),
         StrokeKind::Inside,
     );
+    if active {
+        p.hline(
+            (r.left() + 1.)..=(r.right() - 1.),
+            r.bottom() - 0.5,
+            (2., WHITE),
+        );
+    }
     p.text(
         r.center(),
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(14.),
-        INK,
+        if active { ACCENT } else { INK },
     );
     if response.has_focus() {
-        p.rect_stroke(r.shrink(3.), 2., (1., BLUE), StrokeKind::Inside);
+        p.rect_stroke(r.shrink(3.), 2., (1., ACCENT), StrokeKind::Inside);
     }
     response.clicked()
 }
@@ -166,10 +176,8 @@ impl Table {
                 let text = if let Some(r) = row { &r[i] } else { *heading };
                 let color = if row.is_none() {
                     MUTED
-                } else if *heading == "State" && text == "complete" {
-                    SUCCESS
-                } else if *heading == "State" && matches!(text, "failed" | "verification_failed") {
-                    ERROR
+                } else if text == "complete" {
+                    ACCENT
                 } else {
                     INK
                 };
@@ -184,7 +192,7 @@ impl Table {
         };
         let (head, _) =
             table.allocate_exact_size(vec2(table.available_width(), 30.), Sense::hover());
-        table.painter().rect_filled(head, 0., PAPER);
+        table.painter().rect_filled(head, 0., BG);
         cells(&table, head, None);
         let mut hit = None;
         if self.rows.is_empty() {
@@ -208,9 +216,9 @@ impl Table {
                         let bg = if selected {
                             SELECTED
                         } else if response.hovered() {
-                            HOVER
+                            BG
                         } else if i % 2 == 1 {
-                            STRIPE
+                            Color32::from_rgb(248, 250, 252)
                         } else {
                             WHITE
                         };
