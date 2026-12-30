@@ -1,6 +1,6 @@
 use crate::{
     config::{read_json, save_json},
-    qrp::{Table, hash_slot, words},
+    qrp::{Table, hash_slot, normalize, tokens},
     wire::{Hash, Offer, Query},
 };
 use anyhow::{Result, ensure};
@@ -36,7 +36,7 @@ fn hash_file(mut f: File, mut update: impl FnMut(usize) -> Result<()>) -> Result
     }
     Ok(hash.finalize().into())
 }
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
     rel: PathBuf,
@@ -47,10 +47,10 @@ struct Entry {
     sha256: Hash,
 }
 #[derive(Serialize, Deserialize, Default)]
-struct Index {
+struct Index<T = Vec<Entry>> {
     version: u8,
     root: PathBuf,
-    files: Vec<Entry>,
+    files: T,
 }
 fn timestamp(f: &File) -> Result<u128> {
     Ok(f.metadata()?
@@ -61,7 +61,7 @@ fn timestamp(f: &File) -> Result<u128> {
 pub struct Share {
     pub offer: Offer,
     entry: Entry,
-    terms: Vec<String>,
+    normalized: Box<str>,
     previous_copy: Option<usize>,
 }
 impl Share {
@@ -69,9 +69,9 @@ impl Share {
         if let Some(hash) = q.hash {
             return self.entry.sha256 == hash;
         }
-        q.terms
-            .iter()
-            .all(|t| self.terms.iter().any(|w| w.contains(t)))
+        // Query terms are alphanumeric, so they cannot span a path separator
+        // or punctuation retained in the normalized path.
+        q.terms.iter().all(|t| self.normalized.contains(t))
     }
     pub fn open(&self, root: &Path) -> Result<File> {
         let path = root.join(&self.entry.rel);
@@ -251,8 +251,8 @@ impl Catalog {
                     _ => continue,
                 },
             };
-            let terms = words(&rel.to_string_lossy());
-            for word in &terms {
+            let normalized = normalize(&rel.to_string_lossy()).into_boxed_str();
+            for word in tokens(&normalized) {
                 catalog.table.add(word)
             }
             catalog.table.set(hash_slot(sha256));
@@ -272,14 +272,15 @@ impl Catalog {
                     mtime_ns,
                     sha256,
                 },
-                terms,
+                normalized,
                 previous_copy,
             }));
         }
+        // Borrow both the new entries and any cached tail for the checkpoint.
         let mut next = Index {
             version: 2,
             root: catalog.root.clone(),
-            files: catalog.files.iter().map(|s| s.entry.clone()).collect(),
+            files: catalog.files.iter().map(|s| &s.entry).collect::<Vec<_>>(),
         };
         if cancelled {
             // Retain cached hashes for the unvisited part of the sorted tree.
@@ -287,9 +288,9 @@ impl Catalog {
                 return Ok(catalog);
             };
             let tail = old.files.partition_point(|e| e.rel <= last.rel);
-            next.files.extend_from_slice(&old.files[tail..]);
+            next.files.extend(&old.files[tail..]);
         }
-        if old.version != next.version || old.files != next.files {
+        if old.version != next.version || old.files.iter().ne(next.files.iter().copied()) {
             save_json(&index, &next)?
         }
         Ok(catalog)
@@ -299,6 +300,26 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_path_respects_word_and_directory_boundaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let root = base.join("shared");
+        let folder = root.join("Café");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("Ｔango-東京.mp3"), b"sample")?;
+        let c = Catalog::scan(root, base.join("index.json"))?;
+        for text in ["AFE ang 京", "café tango", "東 mp3"] {
+            let q = Query::new(text)?;
+            assert!(c.files[0].matches(&q));
+            assert!(c.table.matches(&q.bits));
+        }
+        for text in ["feta", "go東", "京mp"] {
+            assert!(!c.files[0].matches(&Query::new(text)?));
+        }
+        Ok(())
+    }
 
     #[test]
     fn interruption_preserves_completed_hashes_only() {

@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::task::JoinHandle;
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,7 +116,9 @@ fn millis() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-fn safe_name(raw: &str) -> String {
+
+/// Turn a peer's suggested name into a single filename for downloads and save dialogs.
+pub fn safe_name(raw: &str) -> String {
     let mut name: String = raw
         .chars()
         .map(|c| {
@@ -271,6 +273,7 @@ pub struct Queue {
     path: PathBuf,
     active: HashMap<String, Running>,
     sources_changed: bool,
+    progress_since: Option<Instant>,
 }
 impl Drop for Queue {
     fn drop(&mut self) {
@@ -296,10 +299,31 @@ impl Queue {
             path,
             active: HashMap::new(),
             sources_changed: false,
+            progress_since: None,
         })
     }
     pub fn save(&self) -> Result<()> {
         save_json(&self.path, &self.store)
+    }
+    pub(crate) fn checkpoint(&mut self) -> Result<()> {
+        self.save()?;
+        self.progress_since = None;
+        self.sources_changed = false;
+        Ok(())
+    }
+    // The partial file is authoritative on restart. Only byte counts can wait
+    // for the next monitor refresh. Flush even if progress has since stalled.
+    fn save_progress(&mut self, now: Instant, progressed: bool) -> Result<()> {
+        if progressed {
+            self.progress_since.get_or_insert(now);
+        }
+        if self
+            .progress_since
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(1))
+        {
+            self.checkpoint()?;
+        }
+        Ok(())
     }
     pub fn enqueue(&mut self, p: &Profile, hit: Hit, dest: Option<&Path>) -> Result<String> {
         self.enqueue_with_sources(p, hit, dest, false, std::iter::empty())
@@ -364,7 +388,7 @@ impl Queue {
             j.add(source);
             Self::collect(j, p, known);
             let id = j.id.clone();
-            self.save()?;
+            self.checkpoint()?;
             return Ok(id);
         }
         let name = safe_name(&f.file_name);
@@ -439,7 +463,7 @@ impl Queue {
         Self::collect(&mut j, p, known);
         self.store.next_id += 1;
         self.store.jobs.push(j);
-        self.save()?;
+        self.checkpoint()?;
         Ok(id)
     }
     pub async fn action(&mut self, id: &str, cmd: &str) -> Result<()> {
@@ -487,7 +511,7 @@ impl Queue {
             }
             _ => bail!("unknown download command"),
         }
-        self.save()
+        self.checkpoint()
     }
     pub async fn stop(&mut self, blocked: Option<&str>) -> Result<()> {
         for j in &mut self.store.jobs {
@@ -502,11 +526,12 @@ impl Queue {
                 j.active_source_id = None;
             }
         }
-        self.save()
+        self.checkpoint()
     }
     pub async fn tick(&mut self, p: &Profile, net: &Transport) -> Result<Vec<crate::Event>> {
         let cfg = p.cfg();
-        let mut dirty = std::mem::take(&mut self.sources_changed);
+        let mut dirty = self.sources_changed;
+        let mut progressed = false;
         let mut changes = vec![];
         let mut running = HashMap::<String, usize>::new();
         for j in &mut self.store.jobs {
@@ -516,7 +541,7 @@ impl Queue {
             let size = j.size();
             if size != j.bytes_completed {
                 j.bytes_completed = size;
-                dirty = true;
+                progressed = true;
             }
             if !run.task.is_finished() {
                 *running
@@ -631,7 +656,9 @@ impl Queue {
             dirty = true;
         }
         if dirty {
-            self.save()?
+            self.checkpoint()?;
+        } else {
+            self.save_progress(Instant::now(), progressed)?;
         }
         Ok(changes)
     }
@@ -639,6 +666,46 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn progress_coalesces_and_flushes_on_stall_or_pause() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = Profile::load(&tmp.path().join("settings.json"))?;
+        let mut q = Queue::open(p.jobs())?;
+        let hit = Hit {
+            offer: Offer {
+                file_name: "recording".into(),
+                sha256: [4; 32],
+                file_size: 100,
+            },
+            public_key: hex::encode([1; 32]),
+            via_peer_key: String::new(),
+            query_hops: 1,
+            query_id_hex: String::new(),
+            result_no: 1,
+        };
+        let id = q.enqueue(&p, hit, None)?;
+        let file = File::options()
+            .write(true)
+            .open(&q.store.jobs[0].incomplete_path)?;
+        let start = Instant::now();
+        for i in 1..=40 {
+            file.set_len(i)?;
+            q.store.jobs[0].bytes_completed = i;
+            q.save_progress(start + Duration::from_millis((i - 1) * 25), true)?;
+        }
+        assert_eq!(Store::load(&p.jobs())?.jobs[0].bytes_completed, 0);
+        assert_eq!(Queue::open(p.jobs())?.store.jobs[0].bytes_completed, 40);
+        q.save_progress(start + Duration::from_secs(1), false)?;
+        assert_eq!(Store::load(&p.jobs())?.jobs[0].bytes_completed, 40);
+        file.set_len(41)?;
+        q.save_progress(start + Duration::from_millis(1025), true)?;
+        q.action(&id, "pause").await?;
+        let saved = Store::load(&p.jobs())?;
+        assert_eq!(saved.jobs[0].status, "paused");
+        assert_eq!(saved.jobs[0].bytes_completed, 41);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn matching_peers_join_default_and_separate_jobs_without_unpausing() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -189,7 +189,8 @@ impl Node {
             capacity: capacity(&self.router, cfg),
             rotate: Instant::now() >= self.rotate_at
                 && crate::overlay::replacement(&self.router, cfg).is_some(),
-            cfg: cfg.clone(),
+            connect_timeout: cfg.wait(),
+            idle_timeout: cfg.idle(),
             tx: self.tx.clone(),
             uploads: self.uploads.clone(),
         };

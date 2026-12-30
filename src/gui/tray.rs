@@ -32,14 +32,6 @@ impl Tray {
             minimized: false,
         })
     }
-    pub fn docked(&self) -> bool {
-        self.panel.as_ref().is_some_and(Panel::docked)
-    }
-    pub fn toggle(&mut self, ctx: &Context) {
-        if let Some(panel) = &mut self.panel {
-            panel.toggle(ctx);
-        }
-    }
     pub fn poll(&mut self, ctx: &Context) {
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         let just_minimized = minimized && !self.minimized;

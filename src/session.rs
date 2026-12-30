@@ -1,6 +1,5 @@
 use crate::{
     catalog::Catalog,
-    config::Config,
     qrp::Table,
     routing::Capacity,
     transfer::{self, read, send},
@@ -8,7 +7,7 @@ use crate::{
     wire::{self, ERROR, HELLO, Id, PUSH, ROUTE, VERSION},
 };
 use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::mpsc, time::timeout};
 
 pub(crate) enum Start {
@@ -38,7 +37,8 @@ pub struct Session {
     pub ultra: bool,
     pub capacity: Capacity,
     pub rotate: bool,
-    pub cfg: Config,
+    pub connect_timeout: Duration,
+    pub idle_timeout: Duration,
     pub tx: Events,
     pub uploads: crate::uploads::Uploads,
 }
@@ -78,7 +78,7 @@ impl Session {
     ) {
         let result = async {
             let outbound = matches!(start, Start::Dial(_));
-            let wait = self.cfg.wait();
+            let wait = self.connect_timeout;
             let mut conn = match start {
                 Start::Incoming(c) => *c,
                 Start::Dial(relays) => net.connect_search(key, wait, &relays).await?,
@@ -138,11 +138,11 @@ impl Session {
             first,
             catalog,
             self.local,
-            self.cfg.idle(),
+            self.idle_timeout,
             Some((&self.uploads, self.id)),
         )
         .await;
-        let shutdown = timeout(self.cfg.wait(), conn.stream.shutdown()).await;
+        let shutdown = timeout(self.connect_timeout, conn.stream.shutdown()).await;
         if result.is_ok() && matches!(shutdown, Ok(Ok(()))) {
             self.uploads.acknowledge(self.id);
         }
@@ -155,7 +155,7 @@ impl Session {
         capacity: Capacity,
         advertised: Table,
     ) -> Result<()> {
-        let wait = self.cfg.wait();
+        let wait = self.connect_timeout;
         if ultra {
             send(&mut conn, &publish(&advertised), wait).await?
         }

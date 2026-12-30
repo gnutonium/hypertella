@@ -1,6 +1,6 @@
 [package]
 name = "hypertella"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Decentralized file search and sharing over HyperDHT"
@@ -12,12 +12,16 @@ required-features = ["cli"]
 
 [features]
 default = ["gui"]
-gui = ["cli", "dep:eframe", "dep:egui-file-dialog", "dep:x11rb", "dep:raw-window-handle"]
+gui = [
+    "cli", "dep:eframe", "dep:egui-file-dialog", "dep:x11rb", "dep:raw-window-handle",
+    "dep:epaint_default_fonts", "dep:miniz_oxide",
+]
 cli = ["dep:percent-encoding", "tokio/signal"]
 
 [dependencies]
-eframe = { version = "0.33", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.33", optional = true, default-features = false, features = ["glow", "x11", "wayland"] }
 egui-file-dialog = { version = "0.12", optional = true, default-features = false }
+miniz_oxide = { version = "0.9", optional = true }
 anyhow = "1"
 peeroxide-dht = "1.8"
 libudx = "1.8"
@@ -31,6 +35,10 @@ unicode-normalization = "0.1"
 percent-encoding = { version = "2", optional = true }
 tempfile = "3"
 humantime = "2"
+
+[build-dependencies]
+epaint_default_fonts = { version = "0.33", optional = true }
+miniz_oxide = { version = "0.9", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", optional = true }

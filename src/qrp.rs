@@ -18,15 +18,21 @@ pub fn hash_slot(hash: [u8; 32]) -> u32 {
     TEXT_BITS + slot(&hash, HASH_BITS)
 }
 
-pub fn words(text: &str) -> Vec<String> {
+pub(crate) fn normalize(text: &str) -> String {
     text.nfkd()
         .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
         .flat_map(char::to_lowercase)
-        .collect::<String>()
+        .collect()
+}
+
+pub(crate) fn tokens(normalized: &str) -> impl Iterator<Item = &str> {
+    normalized
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+}
+
+pub fn words(text: &str) -> Vec<String> {
+    tokens(&normalize(text)).map(str::to_owned).collect()
 }
 
 fn slots(word: &str) -> impl Iterator<Item = u32> + '_ {

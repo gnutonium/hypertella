@@ -38,7 +38,9 @@ The probe verifies the length and digest of a nonempty file up to 64 MiB and dis
 
 The default `gui` feature includes the desktop and terminal in one executable. Run `cargo run -- --cli` to skip window initialization. For a terminal-only source build, use `cargo build --release --locked --no-default-features --features cli`. The container uses this configuration.
 
-The desktop embeds egui and uses the system graphics driver. Linux release targets use glibc so the desktop can load X11 or Wayland at runtime. Use a temporary profile and private bootstrap for desktop tests. Check that Start, Stop, search, transfers and closing the window work. On X11, test hiding and restoring with a tray present.
+The desktop embeds egui and uses the system graphics driver. [build.rs](build.rs) compresses egui’s four fonts for GUI builds. [fonts.rs](src/gui/fonts.rs) loads them once when the desktop opens. Keep the fallback order and emoji scaling in sync with egui when upgrading.
+
+Linux release targets use glibc so the desktop can load X11 or Wayland at runtime. Use a temporary profile and private bootstrap for desktop tests. Check that Start, Stop, search, transfers and closing the window work. On X11, test hiding and restoring with a tray present.
 
 Use `cargo build --release --locked --no-default-features --lib` for the [headless Rust library](LIBRARY.md). Run `cargo test --locked --no-default-features` to exercise the library independently. The [headless integration tests](tests/headless.rs) cover both polling on a regular thread and async control of two live clients.
 

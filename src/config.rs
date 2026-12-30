@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -134,8 +134,12 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(path.parent().context("missing parent")?)?;
-    serde_json::to_writer_pretty(&mut tmp, value)?;
-    tmp.write_all(b"\n")?;
+    {
+        let mut writer = BufWriter::new(&mut tmp);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     Ok(())

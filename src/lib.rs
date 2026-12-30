@@ -20,7 +20,7 @@ mod uploads;
 pub mod wire;
 
 pub use anyhow::Result;
-pub use client::{Client, PeerInfo, Request, SearchInfo, Status};
+pub use client::{Client, DownloadInfo, PeerInfo, Request, SearchInfo, Status};
 pub use config::{Config, Mode, Profile};
 pub use downloads::{Hit, Job};
 pub use events::Event;

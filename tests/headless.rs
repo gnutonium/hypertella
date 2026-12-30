@@ -241,6 +241,17 @@ async fn later_source_resumes_a_partial_and_aliases_allow_independent_copies() -
         let complete = player.job(&id).await?;
         assert_eq!(complete.sources.len(), 2);
         assert_eq!(complete.sources[1].attempts, 1);
+        let rows = player.download_summaries().await?;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.id, id);
+        assert_eq!(row.file_name, complete.file_name);
+        assert_eq!(row.status, "complete");
+        assert_eq!(row.sources, complete.sources.len());
+        assert_eq!(row.bytes_completed, complete.file_size);
+        assert_eq!(row.file_size, complete.file_size);
+        assert_eq!(row.dest_path, complete.dest_path);
+        assert_eq!(row.error, complete.error);
         assert_eq!(fs::read(&dest)?, bytes);
         assert!(first.uploads().await?.is_empty(), "missing share wasn't sent");
         let ranges = second.uploads().await?;

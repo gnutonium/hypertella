@@ -111,7 +111,9 @@ Check the list with `downloads` or `queries` first. A status after `clear` appli
 
 ## Watch downloads
 
-Keep Hypertella running. In a second terminal, use the same folder and config file to run `hypertella status`. The monitor checks once a second and prints the list when it changes. Each row shows the download ID, status, completed and total bytes, and filename. Type `q` and press **Enter** to close the monitor. Redirecting input or output prints a single snapshot.
+Keep Hypertella running. In a second terminal, use the same folder and config file to run `hypertella status`. The monitor checks the saved queue once a second and prints the list when it changes. Hypertella saves byte progress about once a second and saves status changes immediately. After a restart, it reads progress from each partial file.
+
+Each row shows the download ID, status, completed and total bytes, and filename. Type `q` and press **Enter** to close the monitor. Redirecting input or output prints a single snapshot.
 
 For a log in the main window, type `monitor downloads`. Use `monitor on` for all activity and `monitor off` to stop logging.
 

@@ -777,7 +777,6 @@ dependencies = [
  "bytemuck",
  "ecolor",
  "emath",
- "epaint_default_fonts",
  "log",
  "nohash-hasher",
  "parking_lot",
@@ -1121,15 +1120,17 @@ checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "hypertella"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "eframe",
  "egui-file-dialog",
+ "epaint_default_fonts",
  "hex",
  "humantime",
  "libc",
  "libudx",
+ "miniz_oxide 0.9.1",
  "peeroxide-dht",
  "percent-encoding",
  "rand",

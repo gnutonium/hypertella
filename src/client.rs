@@ -46,6 +46,19 @@ pub struct SearchInfo {
     pub offers: usize,
 }
 
+/// Download list row. Fetch the full source history with [Client::job].
+#[derive(Clone, Debug)]
+pub struct DownloadInfo {
+    pub id: String,
+    pub file_name: String,
+    pub status: String,
+    pub bytes_completed: u64,
+    pub file_size: u64,
+    pub sources: usize,
+    pub dest_path: PathBuf,
+    pub error: Option<String>,
+}
+
 /// A submitted operation. Poll once per frame with [Self::try_recv], use
 /// `.await` in async code, or [Self::wait] on a blocking application thread.
 /// Dropping the reply does not undo the command.
@@ -244,7 +257,7 @@ impl Client {
     pub fn save(&self) -> Request<()> {
         self.call(|n| {
             n.profile.save()?;
-            n.queue.save()
+            n.queue.checkpoint()
         })
     }
     /// Returns a search number immediately after dispatch. Results arrive later.
@@ -353,6 +366,26 @@ impl Client {
     }
     pub fn downloads(&self) -> Request<Vec<Job>> {
         self.call(|n| Ok(n.queue.store.jobs.clone()))
+    }
+    /// Poll progress without copying every source and its attempt history.
+    pub fn download_summaries(&self) -> Request<Vec<DownloadInfo>> {
+        self.call(|n| {
+            Ok(n.queue
+                .store
+                .jobs
+                .iter()
+                .map(|j| DownloadInfo {
+                    id: j.id.clone(),
+                    file_name: j.file_name.clone(),
+                    status: j.status.clone(),
+                    bytes_completed: j.bytes_completed,
+                    file_size: j.file_size,
+                    sources: j.sources.len(),
+                    dest_path: j.dest_path.clone(),
+                    error: j.error.clone(),
+                })
+                .collect())
+        })
     }
     pub fn job(&self, id: impl Into<String>) -> Request<Job> {
         let id = id.into();

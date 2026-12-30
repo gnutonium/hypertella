@@ -1,4 +1,5 @@
 //! Desktop shell. The client runs only after Start and shuts down before exit.
+mod fonts;
 mod panels;
 #[cfg(target_os = "linux")]
 mod tray;
@@ -73,6 +74,7 @@ pub fn launch(file: Option<PathBuf>) -> Result<()> {
         "Hypertella",
         opts,
         Box::new(move |cc| {
+            cc.egui_ctx.set_fonts(fonts::definitions());
             configure(&cc.egui_ctx);
             Ok(Box::new(Desktop {
                 tx,
@@ -297,13 +299,6 @@ impl Desktop {
                 }
                 if button(ui, "Save", online && !self.busy) {
                     self.send(Action::Save);
-                }
-                #[cfg(target_os = "linux")]
-                if let Some(tray) = &mut self.tray
-                    && tray.docked()
-                    && ui.button("To tray").clicked()
-                {
-                    tray.toggle(ui.ctx());
                 }
             });
         });

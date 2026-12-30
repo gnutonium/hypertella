@@ -65,7 +65,7 @@ Open **Uploads** to see which files peers are getting from you. The tab shows th
 
 ![Downloads showing four completed files and a fifth transfer in progress](docs/downloads.png)
 
-Closing the window saves your queue and quits. On Linux with a visible X11 tray icon, minimize the window or click **To tray** to keep transfers running in the background. Click the icon to reopen the window. If the panel goes away, Hypertella reopens the window. Without a tray icon, minimizing keeps the window in the taskbar.
+Closing the window saves your queue and quits. Minimizing keeps transfers running in the background. On Linux with a visible X11 tray icon, minimizing hides the window in the tray. Click the icon to reopen it. If the panel goes away, Hypertella reopens the window. Without a tray icon, minimizing keeps the window in the taskbar.
 
 ## Use the terminal
 

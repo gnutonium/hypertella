@@ -1,5 +1,12 @@
 use super::*;
+use hypertella::downloads::safe_name;
 use worker::{JobOp, PAGE_SIZE, PeerOp};
+
+fn save_as_dialog(directory: PathBuf, offered_name: &str) -> FileDialog {
+    FileDialog::new()
+        .initial_directory(directory)
+        .default_file_name(&safe_name(offered_name))
+}
 
 impl Desktop {
     pub(super) fn search(&mut self, ui: &mut Ui) {
@@ -51,9 +58,7 @@ impl Desktop {
                 && let Some(n) = id
             {
                 let name = &self.state.results.current().unwrap()[1];
-                let mut dlg = FileDialog::new()
-                    .initial_directory(self.info.shared.clone())
-                    .default_file_name(name);
+                let mut dlg = save_as_dialog(self.info.shared.clone(), name);
                 dlg.save_file();
                 self.picker = Some((Pick::Save(n), dlg));
             }
@@ -473,5 +478,22 @@ impl Desktop {
                 );
             });
         });
+    }
+}
+
+#[test]
+fn save_as_suggests_only_a_filename() {
+    let folder = PathBuf::from("chosen folder");
+    for (offered, expected) in [
+        ("album/track.mp3", "album_track.mp3"),
+        (r"C:\music\track.mp3", "C__music_track.mp3"),
+        ("..", "_"),
+        ("aux.txt", "_aux.txt"),
+        ("Café au lait.flac", "Café au lait.flac"),
+    ] {
+        let mut dialog = save_as_dialog(folder.clone(), offered);
+        let config = dialog.config_mut();
+        assert_eq!(config.initial_directory, folder);
+        assert_eq!(config.default_file_name, expected);
     }
 }

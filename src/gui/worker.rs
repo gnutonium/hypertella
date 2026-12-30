@@ -160,6 +160,27 @@ fn size(n: u64) -> String {
     unreachable!()
 }
 
+fn download_row(j: hypertella::DownloadInfo) -> Row {
+    let pct = if j.file_size > 0 {
+        100. * j.bytes_completed as f64 / j.file_size as f64
+    } else if j.status == "complete" {
+        100.
+    } else {
+        0.
+    };
+    vec![
+        j.id,
+        j.file_name,
+        j.status,
+        format!("{pct:.1}%"),
+        size(j.bytes_completed),
+        size(j.file_size),
+        j.sources.to_string(),
+        j.dest_path.display().to_string(),
+        j.error.unwrap_or_default(),
+    ]
+}
+
 fn upload_row(u: &hypertella::Upload) -> Row {
     use hypertella::UploadState;
     let state = match u.state {
@@ -514,34 +535,13 @@ impl Worker {
                     self.last_results = Some((0, 0));
                 }
             }
-            Tab::Downloads => {
-                self.send(Update::Jobs(
-                    c.downloads()
-                        .wait()?
-                        .iter()
-                        .map(|j| {
-                            let pct = if j.file_size > 0 {
-                                100. * j.bytes_completed as f64 / j.file_size as f64
-                            } else if j.status == "complete" {
-                                100.
-                            } else {
-                                0.
-                            };
-                            row![
-                                j.id,
-                                j.file_name,
-                                j.status,
-                                format!("{pct:.1}%"),
-                                size(j.bytes_completed),
-                                size(j.file_size),
-                                j.sources.len(),
-                                j.dest_path.display(),
-                                j.error.as_deref().unwrap_or("")
-                            ]
-                        })
-                        .collect(),
-                ));
-            }
+            Tab::Downloads => self.send(Update::Jobs(
+                c.download_summaries()
+                    .wait()?
+                    .into_iter()
+                    .map(download_row)
+                    .collect(),
+            )),
             Tab::Uploads => self.send(Update::Uploads(
                 c.uploads().wait()?.iter().map(upload_row).collect(),
                 uploads_started,
