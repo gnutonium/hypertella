@@ -82,17 +82,11 @@ impl Config {
 #[derive(Deserialize, Serialize)]
 pub struct State {
     pub seed: String,
-    #[serde(default)]
-    pub peers: Vec<String>,
-    #[serde(default)]
-    pub recent: Vec<String>,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             seed: hex::encode(rand::random::<Key>()),
-            peers: vec![],
-            recent: vec![],
         }
     }
 }
@@ -148,7 +142,7 @@ impl Profile {
     pub fn load(path: &Path) -> Result<Self> {
         Self::open(path, None)
     }
-    /// Apply and persist settings while preserving the existing identity and peer cache.
+    /// Apply and persist settings while preserving the existing identity.
     pub fn configure(path: &Path, config: Config) -> Result<Self> {
         Self::open(path, Some(config))
     }
@@ -170,13 +164,7 @@ impl Profile {
         }
         key(&doc.state.seed)?;
         let c = &mut doc.config;
-        doc.state.recent.truncate(32);
-        for s in c
-            .blocked_keys
-            .iter_mut()
-            .chain(&mut doc.state.peers)
-            .chain(&mut doc.state.recent)
-        {
+        for s in &mut c.blocked_keys {
             *s = hex::encode(key(s)?);
         }
         for limit in [
@@ -266,6 +254,24 @@ mod tests {
         fs::write(&path, example).unwrap();
         assert!(Profile::load(&path).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), example);
+    }
+
+    #[test]
+    fn older_peer_lists_are_discarded_but_identity_and_blocks_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let seed = State::default().seed;
+        let blocked = hex::encode([7; 32]);
+        let old = serde_json::json!({
+            "config": { "blockedKeys": [blocked] },
+            "state": { "seed": seed, "peers": [hex::encode([1; 32])], "recent": [hex::encode([2; 32])] }
+        });
+        save_json(&path, &old).unwrap();
+        let profile = Profile::load(&path).unwrap();
+        assert_eq!(profile.doc.state.seed, seed);
+        assert_eq!(profile.cfg().blocked_keys, [blocked]);
+        let saved: serde_json::Value = read_json(&path).unwrap();
+        assert_eq!(saved["state"], serde_json::json!({"seed": seed}));
     }
 
     #[test]

@@ -109,6 +109,8 @@ pub enum Update {
     Status(Status),
     Notice(String),
     Error(String),
+    // The corresponding event already has its own Diagnostics entry.
+    Alert(String),
     Log(Vec<String>),
     Details(String, String),
     Selected(Option<u64>),
@@ -397,7 +399,7 @@ impl Worker {
                 let msg = match op {
                     PeerOp::Connect => {
                         c.connect(key).wait()?;
-                        "Peer saved. Waiting for a connection."
+                        "Connection requested"
                     }
                     PeerOp::Block => {
                         c.block(key).wait()?;
@@ -467,9 +469,9 @@ impl Worker {
             };
             match &e {
                 Event::ScanComplete { .. } | Event::Lagged(_) => self.shares_dirty = true,
-                Event::ScanError(s) => self.send(Update::Error(s.clone())),
+                Event::ScanError(s) => self.send(Update::Alert(s.clone())),
                 Event::ConnectFailed { reason, .. } => {
-                    self.send(Update::Error(format!("Connection failed · {reason}")))
+                    self.send(Update::Alert(format!("Connection failed · {reason}")))
                 }
                 _ => {}
             }

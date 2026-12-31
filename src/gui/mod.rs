@@ -217,6 +217,10 @@ impl Desktop {
                 self.note("Stopped", false);
             }
             Error(msg) => self.note(msg, true),
+            Alert(msg) => {
+                self.notice = msg;
+                self.error = true;
+            }
             Notice(msg) => self.note(msg, false),
             Log(lines) => {
                 for line in lines {

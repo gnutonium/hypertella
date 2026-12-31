@@ -83,7 +83,11 @@ fn terminal_modes_ignore_desktop_environment() {
     doc.config.bootstrap = Some(vec![]);
     save_json(&profile, &doc).unwrap();
 
-    for args in [vec!["--cli"], vec!["--exec", "status", "--exec", "quit"]] {
+    let connect = format!("connect {}", hex::encode([5; 32]));
+    for args in [
+        vec!["--cli"],
+        vec!["--exec", &connect, "--exec", "status", "--exec", "quit"],
+    ] {
         let interactive = args == ["--cli"];
         let mut child = Command::new(env!("CARGO_BIN_EXE_hypertella"))
             .args(args)
@@ -99,11 +103,15 @@ fn terminal_modes_ignore_desktop_environment() {
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(b"status\nquit\n")
+                .write_all(format!("{connect}\nstatus\nquit\n").as_bytes())
                 .unwrap();
         }
         let result = child.wait_with_output().unwrap();
         assert!(result.status.success());
-        assert!(String::from_utf8_lossy(&result.stdout).contains("route occupancy"));
+        let text = String::from_utf8_lossy(&result.stdout);
+        assert!(text.contains("route occupancy"));
+        assert!(text.contains("Connection requested for"));
+        let saved: serde_json::Value = read_json(&profile).unwrap();
+        assert_eq!(saved["state"], serde_json::json!({"seed": doc.state.seed}));
     }
 }

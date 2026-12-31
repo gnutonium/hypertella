@@ -131,7 +131,7 @@ Either side can open the connection for a browse or download. Hypertella can req
 
 | Command | Effect |
 | --- | --- |
-| `connect <key>` | Remember a public key and dial when a slot is free. |
+| `connect <key>` | Try one search connection now. If all slots are full, try again later. |
 | `browse p1` | List up to 1,000 shares directly from that peer. |
 | `block <key>` | Drop that key’s connections and reject future ones. |
 | `blocked` | Show blocked keys. |

@@ -46,21 +46,12 @@ use hypertella::{
     node::Node,
 };
 use std::{fs, path::Path};
-fn profile(
-    root: &Path,
-    name: &str,
-    mode: Mode,
-    bootstrap: String,
-    upstream: Option<&Node>,
-) -> Profile {
+fn profile(root: &Path, name: &str, mode: Mode, bootstrap: String) -> Profile {
     let mut p = Profile::load(&root.join(name).join("hypertella.json")).unwrap();
     let cfg = &mut p.doc.config;
     cfg.bootstrap = Some(vec![bootstrap]);
     cfg.mode = mode;
     cfg.max_ultrapeer_connections = Some(1);
-    if let Some(n) = upstream {
-        p.doc.state.peers.push(hex::encode(n.router.local))
-    }
     p.save().unwrap();
     p
 }
@@ -85,7 +76,7 @@ async fn routed_transfer(require_push: bool) {
         let bs = format!("127.0.0.1:{}", root.local_port().await.unwrap());
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let mut nodes = vec![];
+        let mut nodes: Vec<Node> = vec![];
         let bytes: Vec<u8> = (0..1500000).map(|i| (i % 251) as u8).collect();
         for (name, mode, parent) in [
             ("left", Mode::Ultra, None),
@@ -94,14 +85,18 @@ async fn routed_transfer(require_push: bool) {
             ("source", Mode::Leaf, Some(1)),
             ("unrelated", Mode::Leaf, Some(1)),
         ] {
-            let p = profile(dir, name, mode, bs.clone(), parent.map(|i| &nodes[i]));
+            let p = profile(dir, name, mode, bs.clone());
             if name == "source" {
                 fs::write(p.shared.join("needle.bin"), &bytes).unwrap()
             }
             if name == "unrelated" {
                 fs::write(p.shared.join("nee eed edl dle.txt"), b"haystack").unwrap()
             }
-            nodes.push(Node::start(p).await.unwrap());
+            let mut node = Node::start(p).await.unwrap();
+            if let Some(i) = parent {
+                node.connect(nodes[i].router.local).unwrap();
+            }
+            nodes.push(node);
             for _ in 0..12 {
                 pump(&mut nodes).await;
             }
@@ -259,10 +254,10 @@ async fn auto_discovery_qrp_updates_and_restart() {
         let tmp = tempfile::tempdir().unwrap();
         // Keep the fixture usable on low-memory hosts. Election tests inject
         // available RAM to cover both automatic bootstrap and delayed promotion.
-        let mut a = profile(tmp.path(), "alice", Mode::Ultra, bs.clone(), None);
+        let mut a = profile(tmp.path(), "alice", Mode::Ultra, bs.clone());
         a.doc.config.max_leaf_connections = 1;
         a.save().unwrap();
-        let b = profile(tmp.path(), "bob", Mode::Auto, bs, None);
+        let b = profile(tmp.path(), "bob", Mode::Auto, bs);
         let mut nodes = vec![Node::start(a).await.unwrap()];
         for _ in 0..40 {
             pump(&mut nodes).await;
@@ -299,10 +294,9 @@ async fn auto_discovery_qrp_updates_and_restart() {
                 .leaves,
             0
         );
-        assert_eq!(
-            nodes[1].profile.doc.state.recent,
-            vec![hex::encode(nodes[0].router.local)]
-        );
+        nodes[1].profile.save().unwrap();
+        let saved = fs::read_to_string(&nodes[1].profile.file).unwrap();
+        assert!(!saved.contains(&hex::encode(nodes[0].router.local)));
         nodes[0].router.search("spaces", 3).unwrap();
         for _ in 0..100 {
             pump(&mut nodes).await;

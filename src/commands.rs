@@ -221,7 +221,7 @@ impl Shell {
                 match cmd {
                     "connect" => {
                         n.connect(k).await?;
-                        println!("Remembered {}", hex::encode(k))
+                        println!("Connection requested for {}", hex::encode(k))
                     }
                     "browse" => {
                         let id = n.browse(k).await?;

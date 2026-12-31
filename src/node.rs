@@ -130,16 +130,6 @@ impl Node {
             }
             net.discover_peers(ultra, lookup).await
         }));
-        if lookup && !self.discovered {
-            let state = &self.profile.doc.state;
-            let mut recent = state.recent.clone();
-            recent.shuffle(&mut rand::rng());
-            for s in state.peers.clone().into_iter().chain(recent) {
-                if let Ok(k) = key(&s) {
-                    self.dial(k, vec![])
-                }
-            }
-        }
     }
     fn change_role(&mut self, ultra: bool) {
         // Renegotiate search sessions. Leave direct uploads and downloads alive.
@@ -168,14 +158,15 @@ impl Node {
     pub(crate) fn allowed(&self, k: Key) -> bool {
         k != self.net.key() && !self.router.blocked.contains(&k)
     }
-    fn dial(&mut self, k: Key, relays: Relays) {
+    fn dial(&mut self, k: Key, relays: Relays) -> Result<()> {
+        ensure!(self.allowed(k), "self or blocked key");
         if self
             .links
             .values()
             .any(|l| l.key == k && l.kind == LinkKind::SearchDial)
             || self.router.peers.values().any(|p| p.key == k)
         {
-            return;
+            return Ok(());
         }
         let cfg = self.profile.cfg();
         let pending = self
@@ -183,12 +174,13 @@ impl Node {
             .iter()
             .filter(|(i, l)| l.kind == LinkKind::SearchDial && !self.router.peers.contains_key(i))
             .count();
-        if pending + self.router.peers.values().filter(|p| p.ultra).count()
-            >= cfg.ultra_limit(self.router.ultra)
-        {
-            return;
-        }
-        self.attach(k, Start::Dial(relays))
+        ensure!(
+            pending < usize::from(capacity(&self.router, cfg).mesh)
+                && self.links.len() < cfg.max_connections + 32,
+            "no free search slots"
+        );
+        self.attach(k, Start::Dial(relays));
+        Ok(())
     }
     fn direct_slot(&self, key: Key) -> bool {
         let mut total = 0;
@@ -370,13 +362,6 @@ impl Node {
                     p.update(&self.router.aggregate)?;
                 }
                 self.admit(p)?;
-                if ultra {
-                    let recent = &mut self.profile.doc.state.recent;
-                    let encoded = hex::encode(k);
-                    recent.retain(|x| x != &encoded);
-                    recent.insert(0, encoded);
-                    recent.truncate(32);
-                }
                 Ok(Some(Event::PeerConnected { id, key: k }))
             }
             SessionEvent::Direct(request) => {
@@ -507,19 +492,14 @@ impl Node {
                     rand::random_range(45..=75)
                 });
             match result {
-                Ok(Some(mut candidates)) => {
+                Ok(Some(candidates)) => {
                     let empty = candidates.keys().all(|k| !self.allowed(*k));
                     self.discovered = true;
                     if !healthy {
-                        for s in &self.profile.doc.state.peers {
-                            if let Ok(k) = key(s) {
-                                candidates.entry(k).or_default();
-                            }
-                        }
                         let mut peers: Vec<_> = candidates.into_iter().collect();
                         peers.shuffle(&mut rand::rng());
                         for (k, relays) in peers {
-                            self.dial(k, relays)
+                            let _ = self.dial(k, relays);
                         }
                     }
                     bootstrap = empty
@@ -603,30 +583,13 @@ impl Node {
         self.finish_scan().await
     }
     pub fn connect(&mut self, k: Key) -> Result<()> {
-        ensure!(self.allowed(k), "self or blocked key");
-        let s = hex::encode(k);
-        if !self.profile.doc.state.peers.contains(&s) {
-            self.profile.doc.state.peers.push(s);
-            self.profile.save()?
-        }
-        self.dial(k, vec![]);
-        Ok(())
+        self.dial(k, vec![])
     }
     pub async fn block(&mut self, k: Key, block: bool) -> Result<()> {
         ensure!(k != self.net.key(), "own key");
         if block {
             self.router.blocked.insert(k);
             self.pushes.cancel(k);
-            self.profile
-                .doc
-                .state
-                .peers
-                .retain(|s| s != &hex::encode(k));
-            self.profile
-                .doc
-                .state
-                .recent
-                .retain(|s| s != &hex::encode(k));
             self.links.retain(|_, l| l.key != k);
             self.router.peers.retain(|_, p| p.key != k);
             self.dirty = true;

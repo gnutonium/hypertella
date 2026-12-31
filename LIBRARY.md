@@ -11,7 +11,7 @@ hypertella = { path = "../hypertella", default-features = false }
 
 ## Open a profile
 
-A profile stores the client’s settings, private identity seed and saved peers. Give each running client its own profile and data directory. **The downloads folder is shared**, including completed downloads. Check the folder before connecting.
+A profile stores the client’s settings and private identity seed. Give each running client its own profile and data directory. **The downloads folder is shared**, including completed downloads. Check the folder before connecting.
 
 This example creates a profile on first use and prints the client's current role. Peer discovery and the first scan continue after `Client::open` returns.
 
@@ -49,7 +49,7 @@ fn start(path: &Path) -> Result<Client> {
 }
 ```
 
-The example preserves existing settings. Calling `Profile::configure` on an existing profile replaces all settings, including the block list, and keeps the identity and cached peers. For local tests, use a fresh profile with `bootstrap: Some(vec![])` to skip public bootstrap.
+The example preserves existing settings. Calling `Profile::configure` on an existing profile replaces all settings, including the block list, and keeps the identity. For local tests, use a fresh profile with `bootstrap: Some(vec![])` to skip public bootstrap.
 
 ## Poll from a GUI
 
@@ -86,6 +86,8 @@ Use `client.uploads()` for active uploads and the last 100 finished GET requests
 For local files, `client.shares()` returns a read-only snapshot of the catalog. Refresh it after `Event::ScanComplete` and release old snapshots to free their memory.
 
 ## Identify a search peer
+
+To connect to a specific peer, call `client.connect(key)`. Check `Event::PeerConnected` or `client.peers()` for success.
 
 `client.peers()` lists each connected search peer by its authenticated public key (`peer.key`). Each entry also includes the software identity the peer reports in HELLO. Read `software.vendor` for the four printable ASCII bytes and `software.version` for the major, minor and patch bytes.
 

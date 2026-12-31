@@ -233,7 +233,7 @@ impl Client {
         let peer = peer.into();
         self.call(move |n| n.resolve(&peer))
     }
-    /// Remember a peer and attempt to connect when capacity permits.
+    /// Attempt one search connection to the given public key.
     /// Use [Event::PeerConnected] or [Self::peers] to confirm a connection.
     pub fn connect(&self, key: Key) -> Request<()> {
         self.call(move |n| n.connect(key))

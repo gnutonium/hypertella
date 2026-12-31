@@ -33,6 +33,7 @@ async fn check_records(desktop: Key, remote: Key) -> Result<()> {
 }
 
 async fn connect(client: &mut Client, desktop: Key) -> Result<()> {
+    client.connect(desktop).await?;
     loop {
         match client.event().await? {
             Event::PeerConnected { key, .. } if key == desktop => return Ok(()),
@@ -129,7 +130,7 @@ async fn main() -> Result<()> {
     let (desktop, remote) = (key(desktop)?, key(remote)?);
     ensure!(desktop != remote, "expected two different public keys");
     let dir = tempfile::tempdir()?;
-    let mut profile = Profile::configure(
+    let profile = Profile::configure(
         &dir.path().join("probe.json"),
         Config {
             mode: Mode::Leaf,
@@ -143,7 +144,6 @@ async fn main() -> Result<()> {
         profile.shared.read_dir()?.next().is_none(),
         "expected an empty shared folder"
     );
-    profile.doc.state.peers.push(hex::encode(desktop));
     let mut client = Client::start(profile)?;
     let (result, records) = tokio::join!(
         probe(&mut client, desktop, remote),
