@@ -1,0 +1,63 @@
+[package]
+name = "hypertella"
+version = "0.8.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Decentralized file search and sharing over HyperDHT"
+
+[[bin]]
+name = "hypertella"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["gui"]
+gui = [
+    "cli", "dep:eframe", "dep:egui-file-dialog", "dep:x11rb", "dep:raw-window-handle",
+    "dep:epaint_default_fonts", "dep:miniz_oxide",
+    "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:winit",
+]
+cli = ["dep:percent-encoding", "tokio/signal"]
+
+[dependencies]
+eframe = { version = "0.33", optional = true, default-features = false, features = ["glow", "x11", "wayland"] }
+egui-file-dialog = { version = "0.12", optional = true, default-features = false }
+miniz_oxide = { version = "0.9", optional = true }
+anyhow = "1"
+peeroxide-dht = "1.8"
+libudx = "1.8"
+tokio = { version = "1", features = ["rt", "macros", "fs", "io-util", "sync", "time", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.9"
+unicode-normalization = "0.1"
+percent-encoding = { version = "2", optional = true }
+tempfile = "3"
+humantime = "2"
+
+[build-dependencies]
+epaint_default_fonts = { version = "0.33", optional = true }
+miniz_oxide = { version = "0.9", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = { version = "0.5", optional = true }
+objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSResponder"], optional = true }
+objc2-foundation = { version = "0.2", features = ["NSArray", "NSEnumerator", "NSString", "NSURL"], optional = true }
+winit = { version = "0.30", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
