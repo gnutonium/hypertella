@@ -35,6 +35,8 @@ Type these commands at the Hypertella prompt. Press **Enter** to run a command. 
 | `info 2` | The size, source and other details of result 2. |
 | `magnet 2` | A magnet link for result 2. |
 | `link 2` | A Hypertella file link containing only the SHA-256. |
+| `publish latest_podcast.mp3` | Print a stable link to this filename in your current shares. |
+| `open hypertella://peer/<public-key>/latest_podcast.mp3` | Check the publisher's current episode. Download it if needed. |
 | `open hypertella://search?q=linux+iso` | Open a search for `linux iso`. Use `%2B` for a literal plus sign. |
 | `open hypertella://peer/<public-key>` | Start a browse and return its search ID. |
 | `open hypertella://file/sha256/<hash>` | Queue a download immediately, even before a peer connects. |
@@ -46,6 +48,10 @@ Search by words or by a complete `urn:sha256:<64 hex digits>`. The `shares` and 
 If you have no peers yet, wait for a connection and repeat your search. Once you see a search ID, you can run `results` again as more replies arrive.
 
 Link searches and browses retry twice after 20 seconds of silence per attempt. A result, an empty listing or an explicit error ends the retries. A SHA-256 magnet or URN runs an exact search without downloading. File links take only 64 hexadecimal digits after `/sha256/`. Extra metadata is rejected. The peer supplies the name and size.
+
+Use `publish "my show.mp3"` for a name with spaces. This prints a link for an already shared file. To update the episode, replace it in the shared folder and run `rescan`. The filename must match exactly, including case. A publisher's listing omits directories and includes up to 1,000 files. Conflicting files with the same name cause an error.
+
+Each `open` checks that peer again. The shared library can satisfy the request under any filename with the same SHA-256. New versions keep older downloads intact. The local queue remembers up to 128 recent combinations of peer key, filename and hash so it can identify the last available copy when the publisher cannot be reached.
 
 For a queued file link, `downloads` and `status` show the download ID and hash until a source replies. `pause`, `resume` and `remove` work during lookup. The download keeps the same ID when the transfer starts. If the first three searches find no source, automatic retries back off from 30 seconds to a maximum of five minutes. Use `resume d1` to retry sooner.
 

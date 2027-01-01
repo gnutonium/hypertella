@@ -1,10 +1,35 @@
-use super::{JobOp, Link, Result, Row, Update, Worker, download_row};
+use super::{JobOp, Link, Result, Row, Update, Worker, size};
 use anyhow::Context;
 use hypertella::{
     DownloadInfo,
     config::save_json,
     downloads::{LookupState, PendingDownload, Store},
 };
+
+fn download_row(j: hypertella::DownloadInfo) -> Row {
+    let (peer, name) = j.origin.unwrap_or_default();
+    let pct = if j.file_size > 0 {
+        100. * j.bytes_completed as f64 / j.file_size as f64
+    } else if j.status == "complete" {
+        100.
+    } else {
+        0.
+    };
+    vec![
+        j.id,
+        j.file_name,
+        j.status,
+        format!("{pct:.1}%"),
+        size(j.bytes_completed),
+        size(j.file_size),
+        j.sources.to_string(),
+        j.dest_path.display().to_string(),
+        j.error.unwrap_or_default(),
+        Link::File(j.sha256).to_string(),
+        peer,
+        name,
+    ]
+}
 
 impl Worker {
     pub(super) fn open(&mut self, link: Link) {
@@ -14,7 +39,7 @@ impl Worker {
             }
         } else if self.links.len() >= 32 {
             self.send(Update::Error("Too many pending links".into()));
-        } else if !self.links.contains(&link) {
+        } else if !self.links.contains(&link) && !self.checking.iter().any(|(l, _)| l == &link) {
             self.links.push(link);
             self.waiting();
         }
@@ -22,14 +47,18 @@ impl Worker {
 
     fn waiting(&self) {
         self.send(Update::Waiting(
-            self.links
+            self.checking
                 .iter()
+                .map(|(link, _)| link)
+                .chain(self.links.iter())
                 .map(|link| match link {
                     Link::Peer(key) => format!("Browse {}", hex::encode(key)),
+                    Link::Latest(_, name) => format!("Checking {name}"),
                     Link::Search(q) => format!("Search for {q}"),
                     Link::File(_) => unreachable!(),
                 })
                 .collect(),
+            !self.checking.is_empty(),
         ));
     }
 
@@ -38,8 +67,12 @@ impl Worker {
             return;
         }
         let before = self.links.len();
-        let mut browses = self.browsing.len();
-        if self.links.iter().any(|l| matches!(l, Link::Peer(_))) {
+        let mut browses = self.browsing.len() + self.checking.len();
+        if self
+            .links
+            .iter()
+            .any(|l| matches!(l, Link::Peer(_) | Link::Latest(..)))
+        {
             match self.client.as_ref().unwrap().searches().wait() {
                 Ok(qs) => {
                     browses += qs
@@ -58,6 +91,12 @@ impl Worker {
                     browses += 1;
                     client.browse_link(key)
                 }
+                Link::Latest(key, ref name) if browses < 2 => {
+                    browses += 1;
+                    let request = client.check_latest(key, name.clone());
+                    self.checking.push((link, request));
+                    continue;
+                }
                 other => {
                     self.links.push(other);
                     continue;
@@ -70,6 +109,26 @@ impl Worker {
         }
         if self.links.len() != before {
             self.waiting();
+        }
+    }
+
+    pub(super) fn poll_checks(&mut self) {
+        use hypertella::Latest;
+        for i in (0..self.checking.len()).rev() {
+            let Some(result) = self.checking[i].1.try_recv() else {
+                continue;
+            };
+            drop(self.checking.swap_remove(i));
+            self.waiting();
+            match result {
+                Ok(Latest::Queued(id)) => self.send(Update::Queued(id)),
+                Ok(local @ Latest::Current(_)) => self.send(Update::Notice(local.to_string())),
+                Ok(cached @ Latest::Cached { .. }) => self.send(Update::Details(
+                    "Publisher unavailable".into(),
+                    cached.to_string(),
+                )),
+                Err(e) => self.error(e),
+            }
         }
     }
 
@@ -228,10 +287,10 @@ mod tests {
         tx.send(Action::Open(Link::Peer([5; 32]))).unwrap();
         for count in 1..=2 {
             assert!(matches!(next()?, Update::Activate));
-            assert!(matches!(next()?, Update::Waiting(items) if items.len()==count));
+            assert!(matches!(next()?, Update::Waiting(items, _) if items.len()==count));
         }
         tx.send(Action::CancelLinks).unwrap();
-        assert!(matches!(next()?, Update::Waiting(items) if items.is_empty()));
+        assert!(matches!(next()?, Update::Waiting(items, _) if items.is_empty()));
         drop(tx);
         drop(rx);
         thread.join().unwrap()?;

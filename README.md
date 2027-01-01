@@ -47,19 +47,28 @@ Click **Stop** to disconnect. To stop sharing just one file, move it out of the 
 
 Click **Open link…** or press **Ctrl+O** (**⌘O** on macOS), paste a link and check the action before pressing **Enter**. You can also paste a link into **Search** or run `hypertella --open "hypertella://search?q=linux+iso"`. All three work without registering a URL handler.
 
-Click **Copy link** in Shares, Downloads or Search results to share a file. **Copy peer link** in Diagnostics lets a friend browse your files. Select a search and click **Copy search link** to share its terms.
+To publish a podcast, put `latest_podcast.mp3` in your shared folder. Select it in **Shares** and choose **Copy link → Latest version**. Replace the file under the same name for each new episode and click **Rescan**. Keep using the same profile so your public key stays the same.
+
+Listeners can open that link again or select the download and click **Check for updates**. Each check asks the named peer for its current listing. Hypertella reports **Up to date** if the same audio is already in the local library, even under another name. A new episode downloads separately, keeping the old one. If the publisher is unreachable, Hypertella identifies a previous local copy when available. Checks only run on request.
+
+Choose **Copy link → This exact version** for a particular episode. That link can use any peer with matching content. In Search results and Downloads, the menu shows which peer supplies the latest version. A download still waiting for its first source only has an exact link.
+
+**Copy peer link** in Diagnostics lets a friend browse your files. Select a search and click **Copy search link** to share its terms.
 
 | Link | What happens when you open it |
 | --- | --- |
 | `hypertella://file/sha256/<64 hex digits>` | Adds the file to Downloads. The filename and size appear when a source replies. |
 | `hypertella://peer/<64 hex digits>` | Browses the peer's shared files. |
+| `hypertella://peer/<64 hex digits>/latest_podcast.mp3` | Checks that peer's current version and downloads it if needed. |
 | `hypertella://search?q=linux+iso` | Searches for `linux iso`. |
 
 To open links from other apps on **Linux and Windows**, put the executable in its permanent location and run `hypertella --register-links` once as your normal user. Run it again if you move the executable. On **macOS**, open the app bundle from Applications. Only the `hypertella:` scheme is registered. Your magnet handler stays unchanged.
 
 Opening a link brings the desktop forward. If it's offline, review the shared folder and click **Start**. Browses can begin immediately after Start. Searches wait for a peer connection. A silent search or browse gets two more attempts, each after 20 seconds without a result or error. **Close search** cancels it. An empty listing is a completed browse.
 
-**File links start downloads automatically once a source is available. Completed files are shared by default.** The download keeps its ID while waiting for peers, looking for sources and transferring. Opening the same link selects the existing default download. Unresolved files stay queued across restarts and retry with increasing delays. You can pause, remove or retry them from Downloads. A plain SHA-256 URN or SHA-256 magnet pasted into Search only looks for copies.
+**File links start downloads automatically once a source is available. Completed files are shared by default.** An exact link keeps its download ID while waiting for peers, looking for sources and transferring. Opening the same exact link selects the existing default download. Unresolved files stay queued across restarts and retry with increasing delays. You can pause, remove or retry them from Downloads. A plain SHA-256 URN or SHA-256 magnet pasted into Search only looks for copies.
+
+Latest-version links require a unique filename in the peer's browse listing, which shows up to 1,000 files and omits folders. Use an exact link if the filename is ambiguous or outside the listing.
 
 ## Find files on the network
 

@@ -1,6 +1,7 @@
 //! The worker owns the node. Applications submit commands and poll replies independently.
 use crate::{
-    Event, Hit, Job, Key, Profile, catalog::Catalog, node::Node, routing::Stats, wire::MAX_HOPS,
+    Event, Hit, Job, Key, Latest, Profile, catalog::Catalog, node::Node, routing::Stats,
+    wire::MAX_HOPS,
 };
 use anyhow::{Context, Result, anyhow};
 use std::{
@@ -58,6 +59,8 @@ pub struct DownloadInfo {
     pub bytes_completed: u64,
     pub file_size: u64,
     pub sources: usize,
+    /// Original peer and offered filename, independent of local renaming.
+    pub origin: Option<(String, String)>,
     pub dest_path: PathBuf,
     pub error: Option<String>,
 }
@@ -72,6 +75,10 @@ impl From<&Job> for DownloadInfo {
             bytes_completed: j.bytes_completed,
             file_size: j.file_size,
             sources: j.sources.len(),
+            origin: j
+                .sources
+                .first()
+                .map(|s| (s.hit.public_key.clone(), s.hit.offer.file_name.clone())),
             dest_path: j.dest_path.clone(),
             error: j.error.clone(),
         }
@@ -80,7 +87,8 @@ impl From<&Job> for DownloadInfo {
 
 /// A submitted operation. Poll once per frame with [Self::try_recv], use
 /// `.await` in async code, or [Self::wait] on a blocking application thread.
-/// Dropping the reply does not undo the command.
+/// Dropping a pending update check cancels it before dispatching a download.
+/// Other submitted operations continue when the reply is dropped.
 #[must_use = "observe the response to handle failures"]
 pub struct Request<T>(oneshot::Receiver<Result<T>>);
 impl<T> Request<T> {
@@ -117,6 +125,7 @@ enum BrowseMode {
 enum Command {
     Call(Box<dyn FnOnce(&mut Node) + Send>),
     Browse(Key, BrowseMode, Reply<u64>),
+    Latest(Key, String, Reply<Latest>),
     Block(Key, bool, Reply<()>),
     Action(String, &'static str, Reply<()>),
 }
@@ -321,6 +330,10 @@ impl Client {
     pub fn browse_link(&self, key: Key) -> Request<u64> {
         self.submit(|tx| Command::Browse(key, BrowseMode::Link, tx))
     }
+    /// Check the publisher's current listing. An unchanged file uses the local copy.
+    pub fn check_latest(&self, key: Key, name: impl Into<String>) -> Request<Latest> {
+        self.submit(|tx| Command::Latest(key, name.into(), tx))
+    }
     pub fn searches(&self) -> Request<Vec<SearchInfo>> {
         self.call(|n| {
             Ok(n.router
@@ -491,7 +504,10 @@ fn join(worker: thread::JoinHandle<Result<()>>) -> Result<()> {
         .map_err(|_| anyhow!("client thread panicked"))?
 }
 
-type Listing = (Key, Reply<u64>, Result<Vec<crate::Offer>>);
+enum Listing {
+    Browse(Key, Reply<u64>, Result<Vec<crate::Offer>>),
+    Latest(Key, Reply<Latest>, Result<crate::latest::Resolution>),
+}
 
 async fn dispatch(
     node: &mut Node,
@@ -525,10 +541,30 @@ async fn dispatch(
             }
             match node.browse_request(key) {
                 Ok(fetch) => {
-                    listings.spawn(async move { (key, tx, fetch.await) });
+                    listings.spawn(async move { Listing::Browse(key, tx, fetch.await) });
                 }
                 Err(error) => {
                     let _ = tx.send(Err(error));
+                }
+            }
+        }
+        Command::Latest(key, name, mut tx) => {
+            if listings.len() + node.link_browses() >= 2 {
+                let _ = tx.send(Err(anyhow!("too many pending browses")));
+                return;
+            }
+            match node.resolve_latest(key, &name) {
+                Ok(fetch) => {
+                    listings.spawn(async move {
+                        let result = tokio::select! {
+                            r = fetch => r,
+                            _ = tx.closed() => Err(anyhow!("Check cancelled")),
+                        };
+                        Listing::Latest(key, tx, result)
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
                 }
             }
         }
@@ -543,20 +579,44 @@ async fn drive(
     let mut timer = tokio::time::interval(std::time::Duration::from_millis(25));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut listings = tokio::task::JoinSet::<Listing>::new();
+    let mut waiting = Vec::new();
     loop {
         tokio::select! {
             _ = timer.tick() => {
                 for event in node.tick_events().await? {
                     let _ = events.send(event);
                 }
+                if !waiting.is_empty() && node.scan_progress().is_none() {
+                    for command in waiting.drain(..) {
+                        dispatch(node, command, &events, &mut listings).await;
+                    }
+                }
             }
             Some(listing) = listings.join_next(), if !listings.is_empty() => {
-                let (key, reply, result) = listing?;
-                let _ = reply.send(node.finish_browse(key, result));
+                match listing? {
+                    Listing::Browse(key, reply, result) => {
+                        let _ = reply.send(node.finish_browse(key, result));
+                    }
+                    Listing::Latest(key, reply, result) if !reply.is_closed() => {
+                        let _ = reply.send(result.and_then(|r| node.finish_latest(key, r)));
+                    }
+                    _ => {}
+                }
             }
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()) };
-                dispatch(node, command, &events, &mut listings).await;
+                // A partial startup catalog cannot reliably rule out an existing copy.
+                match command {
+                    Command::Latest(key, name, tx) if node.scan_progress().is_some() => {
+                        waiting.retain(|c| !matches!(c, Command::Latest(_, _, tx) if tx.is_closed()));
+                        if waiting.len() < 2 {
+                            waiting.push(Command::Latest(key, name, tx));
+                        } else {
+                            let _ = tx.send(Err(anyhow!("too many pending browses")));
+                        }
+                    }
+                    other => dispatch(node, other, &events, &mut listings).await,
+                }
             }
         }
     }

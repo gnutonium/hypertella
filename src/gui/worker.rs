@@ -88,6 +88,7 @@ pub enum Action {
     Job(JobOp, String),
     Rescan,
     Filter(String, usize),
+    ShareLink(String),
 }
 
 pub type Row = Vec<String>;
@@ -118,7 +119,8 @@ fn empty_results(search: &hypertella::SearchInfo) -> String {
 
 pub enum Update {
     Activate,
-    Waiting(Vec<String>),
+    Waiting(Vec<String>, bool),
+    ShareLink(String),
     Profile(Info),
     Online(String),
     Offline,
@@ -149,6 +151,7 @@ macro_rules! row {
 
 struct Worker {
     links: Vec<Link>,
+    checking: Vec<(Link, Request<hypertella::Latest>)>,
     store_path: Option<PathBuf>,
     tx: SyncSender<Update>,
     path: PathBuf,
@@ -179,28 +182,6 @@ fn size(n: u64) -> String {
         value /= 1024.;
     }
     unreachable!()
-}
-
-fn download_row(j: hypertella::DownloadInfo) -> Row {
-    let pct = if j.file_size > 0 {
-        100. * j.bytes_completed as f64 / j.file_size as f64
-    } else if j.status == "complete" {
-        100.
-    } else {
-        0.
-    };
-    vec![
-        j.id,
-        j.file_name,
-        j.status,
-        format!("{pct:.1}%"),
-        size(j.bytes_completed),
-        size(j.file_size),
-        j.sources.to_string(),
-        j.dest_path.display().to_string(),
-        j.error.unwrap_or_default(),
-        Link::File(j.sha256).to_string(),
-    ]
 }
 
 fn upload_row(u: &hypertella::Upload) -> Row {
@@ -249,6 +230,7 @@ pub fn run(
 ) -> Result<()> {
     let mut app = Worker {
         links: Vec::new(),
+        checking: vec![],
         store_path: None,
         tx,
         path,
@@ -345,7 +327,7 @@ impl Worker {
         let jobs = p.jobs();
         if self.store_path.as_ref().is_some_and(|old| *old != jobs) {
             self.links.clear();
-            self.send(Update::Waiting(vec![]));
+            self.send(Update::Waiting(vec![], false));
             self.send(Update::Jobs(vec![], vec![]));
         }
         self.path = p.file.clone();
@@ -375,7 +357,8 @@ impl Worker {
     }
     fn stop(&mut self) -> Result<()> {
         self.links.clear();
-        self.send(Update::Waiting(vec![]));
+        self.checking.clear();
+        self.send(Update::Waiting(vec![], false));
         self.browsing.clear();
         self.query = None;
         self.last_results = None;
@@ -404,7 +387,8 @@ impl Worker {
             Job(op, id) if self.client.is_none() => return self.offline_job(op, &id),
             CancelLinks => {
                 self.links.clear();
-                self.send(Update::Waiting(vec![]));
+                self.checking.clear();
+                self.send(Update::Waiting(vec![], false));
                 return Ok(());
             }
             Load(path) => return self.load(&path),
@@ -449,6 +433,12 @@ impl Worker {
         };
         let c = self.client.as_ref().context("Start the client first")?;
         match action {
+            ShareLink(name) => {
+                c.shares().wait()?.published(&name)?;
+                self.send(Update::ShareLink(
+                    Link::Latest(c.public_key(), name).to_string(),
+                ));
+            }
             Save => {
                 c.save().wait()?;
                 self.send(Update::Notice("Profile and queue saved".into()));
@@ -535,6 +525,7 @@ impl Worker {
     }
 
     fn poll(&mut self) -> Result<()> {
+        self.poll_checks();
         let mut log = Vec::new();
         for _ in 0..64 {
             let Some(e) = self.client.as_mut().unwrap().try_event()? else {

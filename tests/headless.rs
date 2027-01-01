@@ -665,3 +665,75 @@ async fn file_links_survive_restart_and_resolve_from_search_and_browse() -> Resu
     })
     .await?
 }
+
+#[tokio::test]
+async fn latest_rechecks_publisher_reuses_local_audio_and_keeps_old_episodes() -> Result<()> {
+    use hypertella::Latest;
+    use peeroxide_dht::hyperdht::{HyperDhtConfig, spawn};
+    tokio::time::timeout(Duration::from_secs(35), async {
+        let runtime = libudx::UdxRuntime::new()?;
+        let mut config = HyperDhtConfig::default();
+        config.dht.host = "127.0.0.1".into();
+        config.dht.firewalled = false;
+        let (_, root, _) = spawn(&runtime, config).await?;
+        let local = format!("127.0.0.1:{}", root.local_port().await?);
+        let tmp = tempfile::tempdir()?;
+        let profile = |name: &str, mode| {
+            Profile::configure(&tmp.path().join(name).join("profile.json"), Config {
+                bootstrap: Some(vec![local.clone()]), mode, ..Config::default()
+            })
+        };
+        let name = "latest_podcast.mp3";
+        let publisher = profile("publisher", Mode::Ultra)?;
+        let published = publisher.shared.join(name);
+        fs::write(&published, b"episode one")?;
+        let mut publisher = Client::start(publisher)?;
+        let key = publisher.public_key();
+        while !matches!(publisher.event().await?, Event::ScanComplete { files: 1 }) {}
+        let listener = profile("listener", Mode::Leaf)?;
+        let path = listener.file.clone();
+        let original = listener.shared.join(name);
+        let alias = listener.shared.join("saved.mp3");
+        fs::write(&original, b"episode one")?;
+        fs::write(&alias, b"episode two")?;
+        let mut player = Client::start(listener)?;
+        player.connect(key).await?;
+        while !matches!(player.event().await?, Event::PeerConnected { .. }) {}
+        assert!(matches!(player.check_latest(key, name).await?, Latest::Current(p) if p == original));
+        fs::write(&published, b"episode two")?;
+        publisher.rescan().await?;
+        while !matches!(publisher.event().await?, Event::ScanComplete { files: 1 }) {}
+        assert!(matches!(player.check_latest(key, name).await?, Latest::Current(p) if p == alias));
+        assert!(player.downloads().await?.is_empty());
+        fs::write(&published, b"episode three")?;
+        publisher.rescan().await?;
+        while !matches!(publisher.event().await?, Event::ScanComplete { files: 1 }) {}
+        let Latest::Queued(id) = player.check_latest(key, name).await? else {
+            anyhow::bail!("expected a new episode")
+        };
+        let episode = wait_for_completion(&player, &id).await?.dest_path;
+        assert_eq!(fs::read(&episode)?, b"episode three");
+        assert_eq!(fs::read(&original)?, b"episode one");
+        assert!(matches!(player.check_latest(key, name).await?, Latest::Current(p) if p == episode));
+        assert_eq!(player.downloads().await?.len(), 1);
+        assert!(player.check_latest(key, "missing.mp3").await.is_err());
+        let folder = published.parent().unwrap().join("other");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join(name), b"conflicting show")?;
+        publisher.rescan().await?;
+        while !matches!(publisher.event().await?, Event::ScanComplete { files: 2 }) {}
+        assert!(publisher.shares().await?.published(name).is_err());
+        assert!(player.check_latest(key, name).await.unwrap_err().to_string().contains("Ambiguous"));
+        assert_eq!(player.downloads().await?.len(), 1);
+        player.shutdown()?;
+        publisher.shutdown()?;
+        root.destroy().await?;
+        let player = Client::start(Profile::configure(&path,Config {
+            bootstrap:Some(vec![]), connect_timeout_ms:100, ..Config::default()
+        })?)?;
+        assert!(matches!(player.check_latest(key, name).await?, Latest::Cached {path,..} if path == episode));
+        player.block(key).await?;
+        assert!(player.check_latest(key, name).await.is_err());
+        player.shutdown()
+    }).await?
+}

@@ -627,6 +627,25 @@ impl Node {
         let cfg = self.profile.cfg().clone();
         Ok(async move { transfer::browse(&net, &cfg, k).await })
     }
+
+    pub(crate) fn latest_request(
+        &self,
+        key: Key,
+    ) -> impl Future<Output = Result<Vec<crate::Offer>>> + Send + use<> {
+        use crate::policy::{LINK_ATTEMPTS, LINK_WAIT};
+        let net = self.net.clone();
+        let cfg = self.profile.cfg().clone();
+        async move {
+            for _ in 0..LINK_ATTEMPTS {
+                if let Ok(reply) =
+                    tokio::time::timeout(LINK_WAIT, transfer::browse(&net, &cfg, key)).await
+                {
+                    return reply;
+                }
+            }
+            anyhow::bail!("Publisher did not respond after three attempts")
+        }
+    }
     pub(crate) fn finish_browse(
         &mut self,
         k: Key,

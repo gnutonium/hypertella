@@ -156,6 +156,26 @@ impl Scan {
 }
 
 impl Catalog {
+    /// Only advertise a name if a listener can resolve it in our browse response.
+    pub fn published(&self, name: &str) -> Result<&Offer> {
+        let offer = crate::transfer::named_offer(self.files.iter().map(|s| &s.offer), name)?;
+        ensure!(
+            self.files
+                .iter()
+                .take(crate::transfer::LIST_LIMIT)
+                .any(|s| &s.offer == offer),
+            "This file is outside the first 1,000 files shown when browsing. Use an exact link."
+        );
+        Ok(offer)
+    }
+
+    pub(crate) fn local_path(&self, hash: &Hash) -> Option<PathBuf> {
+        self.copies(hash).find_map(|share| {
+            share.open(&self.root).ok()?;
+            Some(self.root.join(&share.entry.rel))
+        })
+    }
+
     pub fn lookup(&self, hash: &Hash) -> Option<&Arc<Share>> {
         self.by_hash.get(hash).map(|&i| &self.files[i])
     }

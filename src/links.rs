@@ -5,15 +5,21 @@ use hypertella::{
     config::key,
     wire::{Hash, Query},
 };
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use std::fmt;
 
 pub const MAX_URI: usize = 8192;
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
     File(Hash),
     Peer(Key),
+    Latest(Key, String),
     Search(String),
 }
 
@@ -22,6 +28,12 @@ impl fmt::Display for Link {
         match self {
             Self::File(hash) => write!(f, "hypertella://file/sha256/{}", hex::encode(hash)),
             Self::Peer(peer) => write!(f, "hypertella://peer/{}", hex::encode(peer)),
+            Self::Latest(peer, name) => write!(
+                f,
+                "hypertella://peer/{}/{}",
+                hex::encode(peer),
+                utf8_percent_encode(name, SEGMENT)
+            ),
             Self::Search(text) => write!(
                 f,
                 "hypertella://search?q={}",
@@ -43,9 +55,7 @@ fn decode(value: &str) -> Result<String> {
             );
         }
     }
-    let text = percent_decode_str(&value.replace('+', " "))
-        .decode_utf8()?
-        .into_owned();
+    let text = percent_decode_str(value).decode_utf8()?.into_owned();
     ensure!(
         !text.chars().any(char::is_control),
         "Invalid control character"
@@ -76,9 +86,17 @@ impl Link {
             "file" => Ok(Self::File(key(path
                 .strip_prefix("/sha256/")
                 .context("Expected file/sha256/<hash>")?)?)),
-            "peer" => Ok(Self::Peer(key(path
-                .strip_prefix('/')
-                .context("Expected peer/<key>")?)?)),
+            "peer" => {
+                let path = path.strip_prefix('/').context("Expected peer/<key>")?;
+                if let Some((peer, segment)) = path.split_once('/') {
+                    ensure!(!segment.contains('?'), "Unexpected query in filename link");
+                    let name = decode(segment)?;
+                    hypertella::transfer::validate_name(&name)?;
+                    Ok(Self::Latest(key(peer)?, name))
+                } else {
+                    Ok(Self::Peer(key(path)?))
+                }
+            }
             "search" => {
                 let q = path
                     .strip_prefix('/')
@@ -86,7 +104,7 @@ impl Link {
                     .strip_prefix("?q=")
                     .context("Expected search?q=<query>")?;
                 ensure!(!q.contains('&'), "Expected a single search query");
-                Self::query(&decode(q)?)
+                Self::query(&decode(&q.replace('+', " "))?)
             }
             _ => bail!("Unknown Hypertella link"),
         }
@@ -144,6 +162,8 @@ mod tests {
         for link in [
             Link::File([10; 32]),
             Link::Peer([7; 32]),
+            Link::Latest([8; 32], "latest_podcast.mp3".into()),
+            Link::Latest([8; 32], "café + specials #1%.mp3".into()),
             Link::Search("Jazz & café + 100% #1".into()),
         ] {
             assert_eq!(Link::input(&link.to_string())?, link);
@@ -179,7 +199,12 @@ mod tests {
             "hypertella://file/sha256/0001",
             "hypertella://open/foo",
             &format!("hypertella://file/sha256/{hash}?dn=x"),
-            &format!("hypertella://peer/{hash}/extra"),
+            &format!("hypertella://peer/{hash}/"),
+            &format!("hypertella://peer/{hash}/extra/nested"),
+            &format!("hypertella://peer/{hash}/a%2Fb"),
+            &format!("hypertella://peer/{hash}/a%5Cb"),
+            &format!("hypertella://peer/{hash}/%2E%2e"),
+            &format!("hypertella://peer/{hash}/a?x=y"),
             &format!("hypertella://file/sha256/{hash} --exec quit"),
             &format!("magnet:?xt=urn:btih:{hash}"),
             &format!("magnet:?xt=urn:sha256:{hash}&xt=urn:sha256:{hash}"),
@@ -196,5 +221,18 @@ mod tests {
         ] {
             assert!(Link::uri(s).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn latest_filename_is_one_literal_segment() -> Result<()> {
+        let peer = [10; 32];
+        let base = Link::Peer(peer).to_string();
+        let link = Link::Latest(peer, "latest_podcast.mp3".into());
+        assert_eq!(link.to_string(), format!("{base}/latest_podcast.mp3"));
+        assert_eq!(
+            Link::parse(&format!("{base}/a+b"))?,
+            Link::Latest(peer, "a+b".into())
+        );
+        Ok(())
     }
 }

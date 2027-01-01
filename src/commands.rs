@@ -13,7 +13,7 @@ Files     info <1 or d1>   link <1>   magnet <1>   sources <1>   download <1> [p
 Copies    download-copy <1>   downloads [status]
 Queue     pause <d1>   resume <d1>   remove <d1>   clear complete
 Network   status   peers   connect <key>   block <key>   blocked   unblock <key>
-Library   shares   rescan
+Library   shares   publish <shared filename>   rescan
 Session   monitor [on|downloads|off]   sleep <seconds>   save   quit
 
 Use commas or ranges to select several items, e.g. download 1,3-5.
@@ -209,6 +209,14 @@ impl Shell {
                     )
                 }
             }
+            "publish" => {
+                let name = arg()?;
+                while n.status().await?.scan_progress.is_some() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                n.shares().await?.published(name)?;
+                println!("{}", Link::Latest(n.public_key(), name.to_owned()));
+            }
             "rescan" => {
                 n.rescan().await?;
                 println!("Scanning in the background. Use status to check progress.")
@@ -258,6 +266,10 @@ impl Shell {
                     Link::Peer(key) => {
                         let id = n.browse_link(key).await?;
                         println!("q{id}  Requesting file list")
+                    }
+                    Link::Latest(key, name) => {
+                        println!("Checking {name}…");
+                        println!("{}", n.check_latest(key, name).await?);
                     }
                     Link::File(hash) => println!("Queued {}", n.download_by_hash(hash).await?),
                 }

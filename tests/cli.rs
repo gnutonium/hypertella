@@ -44,6 +44,8 @@ fn init_run_status() {
         "--exec",
         "SHARES",
         "--exec",
+        "publish sample.txt",
+        "--exec",
         "quit",
     ];
     let text = run(&script);
@@ -59,6 +61,14 @@ fn init_run_status() {
         assert_eq!(fs::read(file).unwrap(), b"existing data")
     }
     assert!(text.contains("Public key"));
+    let key = text
+        .lines()
+        .find_map(|s| s.strip_prefix("Public key "))
+        .unwrap();
+    let link = format!("hypertella://peer/{key}/sample.txt");
+    assert!(text.lines().any(|s| s == link));
+    let checked = run(&["--exec", &format!("open {link}"), "--exec", "quit"]);
+    assert!(checked.contains("Up to date"));
     assert!(!text.contains(&doc.state.seed));
     doc.config
         .monitor_ignore_events

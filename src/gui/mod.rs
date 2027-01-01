@@ -1,6 +1,7 @@
 //! Desktop shell. The client runs only after Start and shuts down before exit.
 mod fonts;
 mod instance;
+mod link_menu;
 #[cfg(target_os = "macos")]
 mod macos;
 mod panels;
@@ -98,6 +99,7 @@ pub fn launch(file: Option<PathBuf>, link: Option<Link>) -> Result<()> {
             info: Info::default(),
             busy: false,
             waiting: vec![],
+            checking: false,
             notice: "Choose a shared folder in Profile or click Start.".into(),
             error: false,
             dialog: None,
@@ -172,6 +174,7 @@ struct Desktop {
     error: bool,
     busy: bool,
     waiting: Vec<String>,
+    checking: bool,
     follow: bool,
     dialog: Option<Dialog>,
     picker: Option<(Pick, FileDialog)>,
@@ -223,7 +226,17 @@ impl Desktop {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
-            Waiting(links) => self.waiting = links,
+            Waiting(links, checking) => {
+                self.waiting = links;
+                self.checking = checking;
+            }
+            ShareLink(link) => {
+                ctx.copy_text(link);
+                self.note(
+                    "Link copied. It follows the latest file with this name.",
+                    false,
+                );
+            }
             Profile(info) => {
                 if !self.info.path.as_os_str().is_empty() && info.path != self.info.path {
                     self.state = State::default();
@@ -393,10 +406,12 @@ impl Desktop {
             };
             let message = format!("{first}{suffix}");
             ui.horizontal(|ui| {
-                ui.strong(if self.online() {
-                    "Waiting for peers"
-                } else {
+                ui.strong(if !self.online() {
                     "Waiting for Start"
+                } else if self.checking {
+                    "In progress"
+                } else {
+                    "Waiting for peers"
                 });
                 if ui
                     .button(if more > 0 { "Cancel all" } else { "Cancel" })

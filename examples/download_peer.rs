@@ -16,12 +16,7 @@ async fn find(net: &Transport, peer: Key, cfg: &Config, name: &str) -> Result<Of
         offers.len(),
         start.elapsed().as_secs_f32()
     );
-    let mut matches = offers.into_iter().filter(|o| o.file_name == name);
-    let offer = matches
-        .next()
-        .context("name absent from the returned listing")?;
-    ensure!(matches.all(|o| o == offer), "ambiguous filename");
-    Ok(offer)
+    Ok(transfer::named_offer(&offers, name)?.clone())
 }
 
 async fn probe(net: &Transport, peer: Key, args: &[String]) -> Result<()> {

@@ -17,7 +17,36 @@ use std::{io::SeekFrom, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const CHUNK: usize = 65536;
-const LIST_LIMIT: usize = 1000;
+pub(crate) const LIST_LIMIT: usize = 1000;
+
+/// A publication uses exactly one literal filename from a peer's browse listing.
+pub fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        (1..=1024).contains(&name.len())
+            && !matches!(name, "." | "..")
+            && !name.contains(['/', '\\'])
+            && !name.chars().any(char::is_control),
+        "Expected one filename without directories"
+    );
+    Ok(())
+}
+
+/// Different paths can have the same basename. Only identical offers are interchangeable.
+pub fn named_offer<'a>(
+    offers: impl IntoIterator<Item = &'a Offer>,
+    name: &str,
+) -> Result<&'a Offer> {
+    validate_name(name)?;
+    let mut matches = offers.into_iter().filter(|o| o.file_name == name);
+    let offer = matches
+        .next()
+        .context("Filename missing from the shared file list")?;
+    ensure!(
+        matches.all(|o| o == offer),
+        "Ambiguous filename. The publisher shares different files with this name."
+    );
+    Ok(offer)
+}
 
 fn request(hash: Hash, start: u64, len: u64) -> Vec<u8> {
     let mut data = frame(GET, &[VERSION]);

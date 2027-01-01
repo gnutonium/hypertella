@@ -1,3 +1,4 @@
+use super::link_menu::FileLinks;
 use super::*;
 use hypertella::downloads::{LookupState, safe_name};
 use worker::{JobOp, PAGE_SIZE, PeerOp};
@@ -44,6 +45,15 @@ pub(super) fn open_link(ui: &mut Ui, text: &mut String, focus: &mut bool) -> Opt
                 &key[56..]
             ));
             "Browse"
+        }
+        Ok(Link::Latest(key, name)) => {
+            let message = format!(
+                "Download the current version of {name} from {}…",
+                &hex::encode(key)[..12]
+            );
+            ui.add(Label::new(&message).truncate())
+                .on_hover_text(message);
+            "Check for updates"
         }
         Ok(Link::Search(query)) => {
             ui.add(Label::new(format!("Search for {query}")).truncate())
@@ -98,6 +108,7 @@ impl Desktop {
             let label = match &parsed {
                 Some(Ok(Link::File(_))) => "Download",
                 Some(Ok(Link::Peer(_))) => "Browse",
+                Some(Ok(Link::Latest(..))) => "Check",
                 _ => "Search",
             };
             let enabled = (self.online() || is_link) && !text.is_empty();
@@ -184,7 +195,13 @@ impl Desktop {
                         .copy_text(self.state.results.current().unwrap()[i].clone());
                 }
             }
-            copy_file_link(ui, self.state.results.current().map(|r| &r[6]));
+            let file = self.state.results.current().map(|r| FileLinks {
+                exact: &r[6],
+                publisher: Some((&r[5], &r[1])),
+            });
+            if let Some(choice) = Self::copy_menu(ui, file, false) {
+                self.copy_choice(ui, choice);
+            }
         });
         let empty = self
             .state
@@ -288,16 +305,33 @@ impl Desktop {
                     action = Some(op);
                 }
             }
-            if button(ui, "Copy link", job.is_some())
-                && let Some(j) = job
-            {
-                ui.ctx().copy_text(j[9].clone());
-            }
+            let source = job.and_then(|row| {
+                row.get(10)
+                    .filter(|key| !key.is_empty())
+                    .map(|key| (key.as_str(), row[11].as_str()))
+            });
+            let file = job.map(|row| FileLinks {
+                exact: &row[9],
+                publisher: source,
+            });
+            let choice = Self::copy_menu(ui, file, false);
             if pending.is_none()
                 && button(ui, "Copy path", job.is_some())
                 && let Some(j) = job
             {
                 ui.ctx().copy_text(j[7].clone());
+            }
+            if let Some((peer, name)) = source
+                && ui
+                    .button("Check for updates")
+                    .on_hover_text(format!("Check {name} on {peer}"))
+                    .clicked()
+                && let Ok(key) = hypertella::config::key(peer)
+            {
+                self.send(Action::Open(Link::Latest(key, name.to_owned())));
+            }
+            if let Some(link) = choice {
+                self.copy_choice(ui, link);
             }
         });
         if self.state.jobs.show(
@@ -439,7 +473,13 @@ impl Desktop {
                 ui.ctx()
                     .copy_text(self.state.shares.current().unwrap()[3].clone());
             }
-            copy_file_link(ui, self.state.shares.current().map(|r| &r[3]));
+            let file = self.state.shares.current().map(|r| FileLinks {
+                exact: &r[3],
+                publisher: Some((&self.state.key, &r[1])),
+            });
+            if let Some(choice) = Self::copy_menu(ui, file, true) {
+                self.copy_choice(ui, choice);
+            }
         });
         self.state.shares.show(
             ui,
@@ -630,16 +670,6 @@ fn save_as_suggests_only_a_filename() {
         let config = dialog.config_mut();
         assert_eq!(config.initial_directory, folder);
         assert_eq!(config.default_file_name, expected);
-    }
-}
-
-fn copy_file_link(ui: &mut Ui, urn: Option<&String>) {
-    if button(ui, "Copy link", urn.is_some())
-        && let Some(urn) = urn
-        && let Ok(q) = hypertella::wire::Query::new(urn)
-        && let Some(hash) = q.hash
-    {
-        ui.ctx().copy_text(Link::File(hash).to_string());
     }
 }
 

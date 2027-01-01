@@ -82,6 +82,8 @@ pub struct Store {
     pub jobs: Vec<Job>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<PendingDownload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) checked: Vec<crate::latest::Edition>,
 }
 impl Store {
     pub fn load(path: &Path) -> Result<Self> {
@@ -91,6 +93,7 @@ impl Store {
                 next_id: 1,
                 jobs: vec![],
                 pending: vec![],
+                checked: vec![],
             });
         }
         let s: Self = read_json(path)?;
