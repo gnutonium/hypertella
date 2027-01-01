@@ -132,6 +132,7 @@ pub fn tab_button(ui: &mut Ui, label: &str, active: bool, width: f32) -> bool {
 pub struct Table {
     pub selected: Option<String>,
     pub rows: Vec<Row>,
+    pub reveal: bool,
 }
 
 impl Table {
@@ -204,35 +205,45 @@ impl Table {
                 MUTED,
             );
         } else {
-            ScrollArea::vertical()
+            let mut scroll = ScrollArea::vertical()
                 .id_salt(id)
-                .auto_shrink([false, false])
-                .show_rows(&mut table, 32., self.rows.len(), |ui, range| {
-                    for i in range {
-                        let row = &self.rows[i];
-                        let (area, response) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
-                        let selected = self.selected.as_ref() == Some(&row[0]);
-                        let bg = if selected {
-                            SELECTED
-                        } else if response.hovered() {
-                            BG
-                        } else if i % 2 == 1 {
-                            Color32::from_rgb(248, 250, 252)
-                        } else {
-                            WHITE
-                        };
-                        ui.painter().rect_filled(area, 0., bg);
-                        cells(ui, area, Some(row));
-                        if response.clicked() {
-                            self.selected = Some(row[0].clone());
-                            hit = Some(response.double_clicked());
-                        }
-                        if row.len() > 1 {
-                            response.on_hover_text(&row[1]);
-                        }
+                .auto_shrink([false, false]);
+            if self.reveal
+                && let Some(index) = self
+                    .rows
+                    .iter()
+                    .position(|r| Some(&r[0]) == self.selected.as_ref())
+            {
+                scroll = scroll
+                    .vertical_scroll_offset((index as f32 * 32. - rect.height() * 0.4).max(0.));
+                self.reveal = false;
+            }
+            scroll.show_rows(&mut table, 32., self.rows.len(), |ui, range| {
+                for i in range {
+                    let row = &self.rows[i];
+                    let (area, response) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
+                    let selected = self.selected.as_ref() == Some(&row[0]);
+                    let bg = if selected {
+                        SELECTED
+                    } else if response.hovered() {
+                        BG
+                    } else if i % 2 == 1 {
+                        Color32::from_rgb(248, 250, 252)
+                    } else {
+                        WHITE
+                    };
+                    ui.painter().rect_filled(area, 0., bg);
+                    cells(ui, area, Some(row));
+                    if response.clicked() {
+                        self.selected = Some(row[0].clone());
+                        hit = Some(response.double_clicked());
                     }
-                });
+                    if row.len() > 1 {
+                        response.on_hover_text(&row[1]);
+                    }
+                }
+            });
         }
         ui.painter()
             .rect_stroke(rect, 3., (1., BORDER), StrokeKind::Inside);

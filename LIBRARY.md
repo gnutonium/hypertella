@@ -85,6 +85,12 @@ Use `client.uploads()` for active uploads and the last 100 finished GET requests
 
 For local files, `client.shares()` returns a read-only snapshot of the catalog. Refresh it after `Event::ScanComplete` and release old snapshots to free their memory.
 
+### Links and downloads by hash
+
+For a file link, call `client.download_by_hash(hash)` with the 32-byte digest. The reply gives a persistent download ID even before discovery. `client.download_overview()` returns a single snapshot of transfer summaries and unresolved requests. `pending_downloads()` lists only the latter. `job(id)` and `downloads()` cover transfers with a known offer. The first matching offer from a browse or search converts the request to a transfer with the same ID. Pausing and removing work in both phases.
+
+`client.search_link(text)` and `client.browse_link(key)` return a search number on dispatch. Wait for a search connection before calling `search_link`. Check `SearchInfo.link_attempt` for the current attempt. Each link gets up to three attempts after silence, with 20 seconds per attempt. Clearing the search cancels remaining attempts. Ordinary `search` and `browse` retain their existing behavior.
+
 ## Identify a search peer
 
 To connect to a specific peer, call `client.connect(key)`. Check `Event::PeerConnected` or `client.peers()` for success.

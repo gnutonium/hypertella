@@ -1,3 +1,4 @@
+use crate::links::Link;
 use anyhow::{Context, Result, bail, ensure};
 use hypertella::{
     Client, Event,
@@ -7,8 +8,8 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use std::{path::PathBuf, time::Duration};
 
 const HELP: &str =
-    "Search    search <text or urn:sha256:<hex>>   queries   results [q1]   browse <p1 or key>
-Files     info <1 or d1>   magnet <1>   sources <1>   download <1> [path]
+    "Search    search <text or URN>   open <link>   queries   results [q1]   browse <p1 or key>
+Files     info <1 or d1>   link <1>   magnet <1>   sources <1>   download <1> [path]
 Copies    download-copy <1>   downloads [status]
 Queue     pause <d1>   resume <d1>   remove <d1>   clear complete
 Network   status   peers   connect <key>   block <key>   blocked   unblock <key>
@@ -237,10 +238,29 @@ impl Shell {
                     }
                 }
             }
-            "search" | "query" => {
-                let q = args.join(" ");
-                let id = n.search(&q).await?;
-                println!("q{id}  {q}")
+            "search" | "query" | "open" => {
+                let link = if cmd == "open" {
+                    Link::uri(arg()?)?
+                } else {
+                    Link::input(&args.join(" "))?
+                };
+                match link {
+                    Link::Search(q) => {
+                        let id = if cmd == "open"
+                            || args.first().is_some_and(|text| Link::is_link(text))
+                        {
+                            n.search_link(&q).await?
+                        } else {
+                            n.search(&q).await?
+                        };
+                        println!("q{id}  {q}")
+                    }
+                    Link::Peer(key) => {
+                        let id = n.browse_link(key).await?;
+                        println!("q{id}  Requesting file list")
+                    }
+                    Link::File(hash) => println!("Queued {}", n.download_by_hash(hash).await?),
+                }
             }
             "queries" => {
                 for s in n.searches().await? {
@@ -273,7 +293,7 @@ impl Shell {
                     }
                 )
             }
-            "clear" | "remove" | "pause" | "resume" | "results" | "info" | "magnet"
+            "clear" | "remove" | "pause" | "resume" | "results" | "info" | "magnet" | "link"
             | "download" | "download-copy" | "sources" | "downloads" => {
                 select(n, cmd, args).await?
             }
@@ -335,8 +355,10 @@ async fn select(n: &Client, cmd: &str, args: &[String]) -> Result<()> {
                 }
             }
         }
-    } else if matches!(cmd, "download" | "magnet" | "download-copy" | "sources")
-        || cmd == "info" && !s.starts_with('d')
+    } else if matches!(
+        cmd,
+        "download" | "magnet" | "link" | "download-copy" | "sources"
+    ) || cmd == "info" && !s.starts_with('d')
     {
         let items: Vec<_> = n
             .result_numbers()
@@ -365,6 +387,7 @@ async fn select(n: &Client, cmd: &str, args: &[String]) -> Result<()> {
                     println!("{job}  {}", h.offer.file_name)
                 }
                 "magnet" => println!("{}", magnet(h)),
+                "link" => println!("{}", Link::File(h.offer.sha256)),
                 "info" => {
                     result(h);
                     println!(
@@ -383,21 +406,31 @@ async fn select(n: &Client, cmd: &str, args: &[String]) -> Result<()> {
             }
         }
     } else {
-        let jobs = n.downloads().await?;
+        let (jobs, pending) = n.download_overview().await?;
         let items: Vec<_> = jobs
             .iter()
             .filter_map(|j| Some((j.id.strip_prefix('d')?.parse().ok()?, j.status.as_str())))
+            .chain(
+                pending
+                    .iter()
+                    .filter_map(|p| Some((p.id.strip_prefix('d')?.parse().ok()?, p.status()))),
+            )
             .collect();
         let ids = selector(&s, "d", &items, STATES)?;
         for id in ids {
             let id = format!("d{id}");
             if matches!(cmd, "info" | "downloads") {
+                if let Some(p) = pending.iter().find(|p| p.id == id) {
+                    println!("{}  {}  {}", p.id, p.status(), Link::File(p.sha256));
+                    continue;
+                }
                 let j = jobs.iter().find(|j| j.id == id).context("missing job")?;
                 println!(
                     "{}  {}  {}/{}  {}",
                     j.id, j.status, j.bytes_completed, j.file_size, j.file_name
                 );
                 if cmd == "info" {
+                    let j = n.job(&id).await?;
                     println!(
                         "destination {}\npartial {}",
                         j.dest_path.display(),

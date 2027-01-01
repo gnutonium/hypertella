@@ -70,6 +70,8 @@ The [router tests](src/routing.rs) also check the 336-frame limit with a tree in
 
 ## Reading order
 
+[links.rs](src/links.rs) parses and formats links. Desktop registration, single-instance forwarding and AppKit callbacks live under [gui](src/gui). [link_requests.rs](src/node/link_requests.rs) tracks search and browse attempts. [pending.rs](src/downloads/pending.rs) stores unresolved downloads. [lookups.rs](src/node/lookups.rs) finds sources without consuming transfer slots.
+
 - [gui](src/gui) contains the desktop window, panels, table widgets and X11 tray. Its [worker](src/gui/worker.rs) processes client requests off the display thread.
 - [main.rs](src/main.rs), [commands.rs](src/commands.rs) and [terminal.rs](src/terminal.rs) handle startup, scripting, the prompt and status panel.
 - [client.rs](src/client.rs) owns the worker and the public request API. [events.rs](src/events.rs) defines notifications for the CLI and embedded applications.

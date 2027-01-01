@@ -35,7 +35,19 @@ pub fn panel(config: &Path) -> Result<()> {
     let mut previous = String::new();
     loop {
         let store = Store::load(&path)?;
-        let mut view = format!("Hypertella  {} downloads\n", store.jobs.len());
+        let mut view = format!(
+            "Hypertella  {} downloads\n",
+            store.jobs.len() + store.pending.len()
+        );
+        for p in store.pending {
+            writeln!(
+                view,
+                "{}  {}  {}",
+                p.id,
+                p.status(),
+                hypertella::wire::urn(p.sha256)
+            )?;
+        }
         for j in store.jobs {
             writeln!(
                 view,

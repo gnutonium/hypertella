@@ -1,4 +1,6 @@
 //! Shared by the router and the offline overlay simulator.
+pub const LINK_ATTEMPTS: u8 = 3;
+pub(crate) const LINK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 pub const ROUNDS: [(u8, u16); 3] = [(1, 16), (2, 64), (3, 256)];
 pub const TARGET: usize = 10;
 pub const MESH_FANOUT: usize = 4;

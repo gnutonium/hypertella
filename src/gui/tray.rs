@@ -18,6 +18,12 @@ pub struct Tray {
 }
 
 impl Tray {
+    pub fn restored(&mut self) {
+        if let Some(panel) = &mut self.panel {
+            panel.hidden = false;
+        }
+        self.minimized = true;
+    }
     pub fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let window = match cc.window_handle().ok()?.as_raw() {

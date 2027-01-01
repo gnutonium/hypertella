@@ -13,7 +13,7 @@ One download includes both the desktop app and the terminal client.
 | System | Download | How to open it |
 | --- | --- | --- |
 | Windows | [Intel or AMD](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-windows-x64.exe) · [ARM64](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-windows-arm64.exe) | Save the `.exe` and double-click it. |
-| macOS | [Apple silicon](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-macos-arm64.tar.gz) · [Intel](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-macos-x64.tar.gz) | Double-click the `.tar.gz` archive, then open `hypertella` in the extracted folder. |
+| macOS | [Apple silicon](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-macos-arm64.tar.gz) · [Intel](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-macos-x64.tar.gz) | Extract the archive, drag `Hypertella.app` into Applications and open it once. |
 | Linux | [Intel or AMD](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-linux-x64) · [ARM64](https://github.com/gnutonium/hypertella/releases/latest/download/hypertella-linux-arm64) | In the download folder, run `chmod +x hypertella-linux-x64` and then `./hypertella-linux-x64`. Replace `x64` with `arm64` on ARM. |
 
 <details>
@@ -42,6 +42,24 @@ The desktop opens offline. On Linux without a display, Hypertella starts in [ter
 5. Your friend selects `hello.txt` in the **Search** results and clicks **Download**. Keep both apps running until the transfer finishes.
 
 Click **Stop** to disconnect. To stop sharing just one file, move it out of the shared folder and click **Rescan** in **Shares**.
+
+## Share and open links
+
+Click **Open link…** or press **Ctrl+O** (**⌘O** on macOS), paste a link and check the action before pressing **Enter**. You can also paste a link into **Search** or run `hypertella --open "hypertella://search?q=linux+iso"`. All three work without registering a URL handler.
+
+Click **Copy link** in Shares, Downloads or Search results to share a file. **Copy peer link** in Diagnostics lets a friend browse your files. Select a search and click **Copy search link** to share its terms.
+
+| Link | What happens when you open it |
+| --- | --- |
+| `hypertella://file/sha256/<64 hex digits>` | Adds the file to Downloads. The filename and size appear when a source replies. |
+| `hypertella://peer/<64 hex digits>` | Browses the peer's shared files. |
+| `hypertella://search?q=linux+iso` | Searches for `linux iso`. |
+
+To open links from other apps on **Linux and Windows**, put the executable in its permanent location and run `hypertella --register-links` once as your normal user. Run it again if you move the executable. On **macOS**, open the app bundle from Applications. Only the `hypertella:` scheme is registered. Your magnet handler stays unchanged.
+
+Opening a link brings the desktop forward. If it's offline, review the shared folder and click **Start**. Browses can begin immediately after Start. Searches wait for a peer connection. A silent search or browse gets two more attempts, each after 20 seconds without a result or error. **Close search** cancels it. An empty listing is a completed browse.
+
+**File links start downloads automatically once a source is available. Completed files are shared by default.** The download keeps its ID while waiting for peers, looking for sources and transferring. Opening the same link selects the existing default download. Unresolved files stay queued across restarts and retry with increasing delays. You can pause, remove or retry them from Downloads. A plain SHA-256 URN or SHA-256 magnet pasted into Search only looks for copies.
 
 ## Find files on the network
 

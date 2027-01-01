@@ -1,11 +1,17 @@
 //! Desktop shell. The client runs only after Start and shuts down before exit.
 mod fonts;
+mod instance;
+#[cfg(target_os = "macos")]
+mod macos;
 mod panels;
+mod register;
+pub use register::register;
 #[cfg(target_os = "linux")]
 mod tray;
 mod widgets;
 mod worker;
 
+use crate::links::Link;
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, *};
 use egui_file_dialog::FileDialog;
@@ -27,7 +33,7 @@ pub fn desktop_available() -> bool {
             .any(|key| env::var_os(key).is_some_and(|v| !v.is_empty()))
 }
 
-fn default_path() -> Result<PathBuf> {
+fn data_home() -> Result<PathBuf> {
     #[cfg(target_os = "linux")]
     let base = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -39,16 +45,19 @@ fn default_path() -> Result<PathBuf> {
     let base = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let base = std::env::home_dir();
-    Ok(base
-        .context("No user data directory. Specify --config FILE")?
-        .join("hypertella/hypertella.json"))
+    base.context("No user data directory")
 }
 
-pub fn launch(file: Option<PathBuf>) -> Result<()> {
-    let path = match file {
-        Some(p) => p,
-        None => default_path()?,
+pub fn launch(file: Option<PathBuf>, link: Option<Link>) -> Result<()> {
+    let base = data_home()?.join("hypertella");
+    let path = file.unwrap_or_else(|| base.join("hypertella.json"));
+    let Some(instance) = instance::Instance::acquire(&base, &path, link.as_ref())? else {
+        return Ok(());
     };
+    anyhow::ensure!(
+        desktop_available(),
+        "Opening a link requires a running desktop or a display"
+    );
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
@@ -69,31 +78,38 @@ pub fn launch(file: Option<PathBuf>) -> Result<()> {
     };
     let (tx, commands) = mpsc::sync_channel(32);
     let (updates, rx) = mpsc::sync_channel(64);
-    let worker = thread::spawn(move || worker::run(path, commands, updates));
-    let result = eframe::run_native(
-        "Hypertella",
-        opts,
-        Box::new(move |cc| {
-            cc.egui_ctx.set_fonts(fonts::definitions());
-            configure(&cc.egui_ctx);
-            Ok(Box::new(Desktop {
-                tx,
-                rx,
-                state: State::default(),
-                follow: true,
-                tab: Tab::Search,
-                settings: Settings::default(),
-                info: Info::default(),
-                busy: false,
-                notice: "Choose a shared folder in Profile or click Start.".into(),
-                error: false,
-                dialog: None,
-                picker: None,
-                #[cfg(target_os = "linux")]
-                tray: tray::Tray::new(cc),
-            }))
-        }),
-    );
+    if let Some(link) = link {
+        tx.try_send(Action::Open(link))
+            .map_err(|_| anyhow::anyhow!("Cannot queue link"))?;
+    }
+    #[cfg(target_os = "macos")]
+    let urls = tx.clone();
+    let worker = thread::spawn(move || worker::run(path, commands, updates, Some(instance)));
+    let create: eframe::AppCreator<'static> = Box::new(move |cc| {
+        cc.egui_ctx.set_fonts(fonts::definitions());
+        configure(&cc.egui_ctx);
+        Ok(Box::new(Desktop {
+            tx,
+            rx,
+            state: State::default(),
+            follow: true,
+            tab: Tab::Search,
+            settings: Settings::default(),
+            info: Info::default(),
+            busy: false,
+            waiting: vec![],
+            notice: "Choose a shared folder in Profile or click Start.".into(),
+            error: false,
+            dialog: None,
+            picker: None,
+            #[cfg(target_os = "linux")]
+            tray: tray::Tray::new(cc),
+        }))
+    });
+    #[cfg(target_os = "macos")]
+    let result = macos::run(opts, create, urls);
+    #[cfg(not(target_os = "macos"))]
+    let result = eframe::run_native("Hypertella", opts, create);
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("Client worker panicked"))??;
@@ -112,6 +128,7 @@ enum Tab {
 }
 
 enum Dialog {
+    OpenLink { text: String, focus: bool },
     Confirm(&'static str, String, Action),
     Details(String, String),
     Sources(Table),
@@ -132,6 +149,7 @@ struct State {
     queries: Table,
     results: Table,
     jobs: Table,
+    pending: Vec<hypertella::downloads::PendingDownload>,
     uploads: Table,
     uploads_seen: u64,
     peer: String,
@@ -153,6 +171,7 @@ struct Desktop {
     notice: String,
     error: bool,
     busy: bool,
+    waiting: Vec<String>,
     follow: bool,
     dialog: Option<Dialog>,
     picker: Option<(Pick, FileDialog)>,
@@ -192,9 +211,19 @@ impl Desktop {
     fn dirty(&self) -> bool {
         self.settings != self.info.settings
     }
-    fn update_data(&mut self, update: Update) {
+    fn update_data(&mut self, update: Update, ctx: &egui::Context) {
         use Update::*;
         match update {
+            Activate => {
+                #[cfg(target_os = "linux")]
+                if let Some(tray) = &mut self.tray {
+                    tray.restored();
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            Waiting(links) => self.waiting = links,
             Profile(info) => {
                 if !self.info.path.as_os_str().is_empty() && info.path != self.info.path {
                     self.state = State::default();
@@ -230,12 +259,17 @@ impl Desktop {
             Status(st) => self.state.status = Some(st),
             Sources(rows) => {
                 let selected = rows.first().map(|row| row[0].clone());
-                self.dialog = Some(Dialog::Sources(Table { selected, rows }));
+                self.dialog = Some(Dialog::Sources(Table {
+                    selected,
+                    rows,
+                    ..Default::default()
+                }));
             }
             Details(label, body) => self.dialog = Some(Dialog::Details(label, body)),
             Selected(id) => {
                 self.switch(Tab::Search);
                 self.state.queries.selected = id.map(|n| n.to_string());
+                self.state.queries.reveal = id.is_some();
                 self.state.results = Table::default();
                 self.note(
                     if let Some(id) = id {
@@ -248,7 +282,10 @@ impl Desktop {
             }
             Queries(rows) => self.state.queries.replace(rows),
             Results(rows) => self.state.results.replace(rows),
-            Jobs(rows) => self.state.jobs.replace(rows),
+            Jobs(rows, pending) => {
+                self.state.pending = pending;
+                self.state.jobs.replace(rows);
+            }
             Uploads(rows, started) => {
                 self.state.uploads.replace(rows);
                 if self.tab == Tab::Uploads {
@@ -257,8 +294,9 @@ impl Desktop {
             }
             Queued(id) => {
                 self.switch(Tab::Downloads);
-                self.note(format!("Queued {id}"), false);
+                self.note(format!("Download {id}"), false);
                 self.state.jobs.selected = Some(id);
+                self.state.jobs.reveal = true;
             }
             Peers(peers, blocked) => {
                 self.state.peers.replace(peers);
@@ -304,6 +342,19 @@ impl Desktop {
                 if button(ui, "Save", online && !self.busy) {
                     self.send(Action::Save);
                 }
+                let shortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+                let enabled = !self.busy && self.dialog.is_none() && self.picker.is_none();
+                if ui
+                    .add_enabled(enabled, Button::new("Open link…"))
+                    .on_hover_text(ui.ctx().format_shortcut(&shortcut))
+                    .clicked()
+                    || (enabled && ui.input_mut(|i| i.consume_shortcut(&shortcut)))
+                {
+                    self.dialog = Some(Dialog::OpenLink {
+                        text: String::new(),
+                        focus: true,
+                    });
+                }
             });
         });
         ui.horizontal(|ui| {
@@ -333,6 +384,30 @@ impl Desktop {
             }
         });
         ui.add_space(5.);
+        if let Some(first) = self.waiting.first() {
+            let more = self.waiting.len() - 1;
+            let suffix = if more > 0 {
+                format!(" (+{more})")
+            } else {
+                String::new()
+            };
+            let message = format!("{first}{suffix}");
+            ui.horizontal(|ui| {
+                ui.strong(if self.online() {
+                    "Waiting for peers"
+                } else {
+                    "Waiting for Start"
+                });
+                if ui
+                    .button(if more > 0 { "Cancel all" } else { "Cancel" })
+                    .clicked()
+                {
+                    self.send(Action::CancelLinks);
+                }
+                ui.add(Label::new(message).truncate())
+                    .on_hover_text(self.waiting.join("\n"));
+            });
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             let y = ui.cursor().top() + 32.;
@@ -393,6 +468,9 @@ impl Desktop {
             let modal = Modal::new(Id::new("dialog")).show(ctx, |ui| {
                 ui.set_width(480.);
                 match dialog {
+                    Dialog::OpenLink { text, focus } => {
+                        choice = panels::open_link(ui, text, focus).map(Action::Open);
+                    }
                     Dialog::Sources(table) => {
                         ui.set_width(675.);
                         ui.heading("Names and sources");
@@ -474,7 +552,7 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         for _ in 0..64 {
             match self.rx.try_recv() {
-                Ok(update) => self.update_data(update),
+                Ok(update) => self.update_data(update, ctx),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.note("Client worker stopped", true);

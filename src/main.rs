@@ -1,6 +1,7 @@
 mod commands;
 #[cfg(feature = "gui")]
 mod gui;
+mod links;
 mod terminal;
 use anyhow::{Context, Result, bail, ensure};
 use commands::Shell;
@@ -34,12 +35,38 @@ fn main() -> Result<()> {
     while let Some(arg) = args.next() {
         let a = arg.to_str().context("invalid argument")?;
         match a {
+            #[cfg(feature = "gui")]
+            "--register-links" => {
+                ensure!(
+                    file.is_none()
+                        && !cli
+                        && scripts.is_empty()
+                        && mode.is_none()
+                        && args.next().is_none(),
+                    "Use --register-links alone"
+                );
+                return gui::register();
+            }
+            #[cfg(feature = "gui")]
+            "--open" => {
+                let raw = args.next().context("Expected a Hypertella link")?;
+                ensure!(
+                    !cli && scripts.is_empty() && mode.is_none() && args.next().is_none(),
+                    "Expected --open <uri> without other commands"
+                );
+                let link = links::Link::parse(raw.to_str().context("Invalid link")?)?;
+                return gui::launch(file, Some(link));
+            }
             "--version" | "-v" => {
                 println!("hypertella {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "--help" | "-h" | "help" => {
                 println!("{USAGE}");
+                #[cfg(feature = "gui")]
+                println!(
+                    "\n  --open <uri>       Open a hypertella:// link in the desktop\n  --register-links   Register the desktop for hypertella:// links"
+                );
                 return Ok(());
             }
             "--cli" => cli = true,
@@ -57,7 +84,7 @@ fn main() -> Result<()> {
     let terminal = cli || mode.is_some() || !scripts.is_empty();
     #[cfg(feature = "gui")]
     if !terminal && gui::desktop_available() {
-        return gui::launch(file);
+        return gui::launch(file, None);
     }
     #[cfg(not(feature = "gui"))]
     let _ = terminal;

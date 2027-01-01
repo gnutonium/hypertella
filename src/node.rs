@@ -1,3 +1,5 @@
+mod link_requests;
+mod lookups;
 use crate::{
     Event,
     catalog::{Catalog, Scan},
@@ -43,6 +45,8 @@ pub struct Node {
     pub profile: Profile,
     pub router: Router,
     pub queue: Queue,
+    pub(crate) lookups: lookups::Lookups,
+    pub(crate) requests: Vec<link_requests::Request>,
     pub(crate) uploads: crate::uploads::Uploads,
     net: Transport,
     pushes: crate::transport::push::Pushes,
@@ -95,6 +99,8 @@ impl Node {
             profile,
             router,
             queue,
+            lookups: Default::default(),
+            requests: vec![],
             uploads: Default::default(),
             pushes: net.enable_push(),
             net,
@@ -428,7 +434,11 @@ impl Node {
         }
     }
     fn observe_hits(&mut self, search: u64, added: usize) {
-        if let Some(s) = self.router.searches.iter().find(|s| s.number == search) {
+        if let Some(s) = self.router.searches.iter_mut().find(|s| s.number == search) {
+            if self.lookups.contains(search) {
+                s.stop_expanding();
+            }
+            self.lookups.offers_changed();
             self.queue
                 .observe(&self.profile, &s.hits[s.hits.len() - added..]);
         }
@@ -551,6 +561,13 @@ impl Node {
         }
         self.refresh_tables();
         self.router.prune();
+        self.poll_requests(Instant::now()).await;
+        self.lookups.poll(
+            &mut self.router,
+            &mut self.queue,
+            &self.profile,
+            Instant::now(),
+        );
         messages.extend(self.queue.tick(&self.profile, &self.net).await?);
         Ok(messages)
     }
@@ -616,19 +633,34 @@ impl Node {
         result: Result<Vec<crate::Offer>>,
     ) -> Result<u64> {
         ensure!(self.allowed(k), "blocked key");
+        self.router.create(format!("browse {}", hex::encode(k)));
+        self.finish_listing(self.router.searches.len() - 1, k, result)
+    }
+    fn finish_listing(
+        &mut self,
+        index: usize,
+        k: Key,
+        result: Result<Vec<crate::Offer>>,
+    ) -> Result<u64> {
+        let search = &self.router.searches[index];
+        let (id, n) = (search.id, search.number);
         let s = hex::encode(k);
-        let (id, n) = self.router.create(format!("browse {s}"));
+        let result = if self.allowed(k) {
+            result
+        } else {
+            Err(anyhow::anyhow!("blocked key"))
+        };
         match result {
             Ok(offers) => {
                 if let Some(Event::Results { added, .. }) = self.router.ingest(id, k, s, 1, offers)
                 {
                     self.observe_hits(n, added);
                 }
-                self.router.searches.last_mut().unwrap().status = "complete";
+                self.router.searches[index].status = "complete";
                 Ok(n)
             }
             Err(error) => {
-                let search = self.router.searches.last_mut().unwrap();
+                let search = &mut self.router.searches[index];
                 search.status = "failed";
                 search.error = Some(format!("{error:#}"));
                 Err(error)
@@ -650,6 +682,7 @@ impl Node {
         if let Some(scan) = self.scan.take() {
             scan.cancel().await;
         }
+        self.requests.clear();
         self.incoming.close();
         // Drop all search senders together so the writers can send FIN before
         // the transport stops. A slow peer must not hold up shutdown.

@@ -1120,7 +1120,7 @@ checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "hypertella"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1131,6 +1131,9 @@ dependencies = [
  "libc",
  "libudx",
  "miniz_oxide 0.9.1",
+ "objc2 0.5.3",
+ "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
  "peeroxide-dht",
  "percent-encoding",
  "rand",
@@ -1142,6 +1145,7 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "windows-sys 0.61.2",
+ "winit",
  "x11rb",
 ]
 

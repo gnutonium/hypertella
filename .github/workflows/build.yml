@@ -76,7 +76,10 @@ jobs:
         run: |
           set -euo pipefail
           for arch in x64 arm64; do
-            tar -tzf "hypertella-macos-$arch.tar.gz" | grep -Fx hypertella
+            mac_files=$(tar -tzf "hypertella-macos-$arch.tar.gz")
+            grep -Fx hypertella <<< "$mac_files"
+            grep -Fx Hypertella.app/Contents/Info.plist <<< "$mac_files"
+            grep -Fx Hypertella.app/Contents/MacOS/hypertella <<< "$mac_files"
             file "hypertella-linux-$arch" | grep -F 'ELF 64-bit'
             if readelf -d "hypertella-linux-$arch" | grep -Ei 'NEEDED.*lib(gtk|tk|tcl|Qt|X11|wayland|GL\.)'; then
               echo "Unexpected desktop dependency at CLI startup"

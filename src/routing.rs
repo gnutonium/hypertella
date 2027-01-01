@@ -118,6 +118,10 @@ pub struct Search {
     next: Option<Next>,
 }
 impl Search {
+    /// Accept replies already in flight without expanding a resolved lookup.
+    pub(crate) fn stop_expanding(&mut self) {
+        self.next = None;
+    }
     fn reached_target(&self) -> bool {
         if self.exact.is_none() {
             return self.file_count() >= TARGET;
@@ -225,7 +229,8 @@ impl Router {
         let now = Instant::now();
         for i in 0..self.searches.len() {
             let s = &mut self.searches[i];
-            if s.status != "active" {
+            // Direct browses have no query routes. Their request owns completion.
+            if s.status != "active" || s.queries_sent.is_none() {
                 continue;
             }
 
@@ -280,6 +285,15 @@ impl Router {
         let (_, n) = self.create(text.into());
         self.launch(self.searches.len() - 1, &q, 0, ttl);
         Ok(n)
+    }
+    pub(crate) fn retry_search(&mut self, index: usize) -> Result<()> {
+        let s = &mut self.searches[index];
+        let query = Query::new(&s.text)?;
+        // Start fresh rounds with a new packet ID. Late replies still reach the same row.
+        s.id = rand::random();
+        s.ids.push(s.id);
+        self.launch(index, &query, 0, MAX_HOPS - 1);
+        Ok(())
     }
     fn launch(&mut self, index: usize, q: &Query, round: usize, max_ttl: u8) {
         let s = &mut self.searches[index];

@@ -1,3 +1,4 @@
+mod pending;
 use crate::{
     catalog::digest,
     config::{Profile, key, read_json, save_json},
@@ -7,6 +8,7 @@ use crate::{
     wire::Offer,
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use pending::{LookupState, PendingDownload};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -78,6 +80,8 @@ pub struct Store {
     pub version: u8,
     pub next_id: u64,
     pub jobs: Vec<Job>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingDownload>,
 }
 impl Store {
     pub fn load(path: &Path) -> Result<Self> {
@@ -86,10 +90,12 @@ impl Store {
                 version: 1,
                 next_id: 1,
                 jobs: vec![],
+                pending: vec![],
             });
         }
         let s: Self = read_json(path)?;
         ensure!(s.version == 1, "unknown downloads format");
+        s.validate_pending()?;
         for j in &s.jobs {
             ensure!(
                 STATES.contains(&j.status.as_str()) && !j.sources.is_empty(),
@@ -392,7 +398,14 @@ impl Queue {
             return Ok(id);
         }
         let name = safe_name(&f.file_name);
-        let id = format!("d{}", self.store.next_id);
+        let pending = self
+            .store
+            .pending
+            .iter()
+            .position(|p| !separate && p.sha256 == f.sha256);
+        let id = pending
+            .map(|i| self.store.pending[i].id.clone())
+            .unwrap_or_else(|| format!("d{}", self.store.next_id));
         let base = p.shared.join(&name);
         let mut path = dest
             .map(std::path::absolute)
@@ -461,12 +474,20 @@ impl Queue {
         };
         j.add(source);
         Self::collect(&mut j, p, known);
-        self.store.next_id += 1;
+        if let Some(i) = pending {
+            self.store.pending.remove(i);
+        } else {
+            self.store.next_id += 1;
+        }
         self.store.jobs.push(j);
         self.checkpoint()?;
         Ok(id)
     }
     pub async fn action(&mut self, id: &str, cmd: &str) -> Result<()> {
+        if self.store.pending.iter().any(|p| p.id == id) {
+            self.store.control_pending(id, cmd)?;
+            return self.checkpoint();
+        }
         let i = self
             .store
             .jobs

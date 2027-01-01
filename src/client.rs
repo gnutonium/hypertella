@@ -36,6 +36,7 @@ pub struct PeerInfo {
 }
 #[derive(Clone, Debug)]
 pub struct SearchInfo {
+    pub link_attempt: Option<u8>,
     pub number: u64,
     pub text: String,
     pub status: &'static str,
@@ -51,6 +52,7 @@ pub struct SearchInfo {
 #[derive(Clone, Debug)]
 pub struct DownloadInfo {
     pub id: String,
+    pub sha256: crate::wire::Hash,
     pub file_name: String,
     pub status: String,
     pub bytes_completed: u64,
@@ -58,6 +60,22 @@ pub struct DownloadInfo {
     pub sources: usize,
     pub dest_path: PathBuf,
     pub error: Option<String>,
+}
+
+impl From<&Job> for DownloadInfo {
+    fn from(j: &Job) -> Self {
+        Self {
+            id: j.id.clone(),
+            sha256: j.sha256,
+            file_name: j.file_name.clone(),
+            status: j.status.clone(),
+            bytes_completed: j.bytes_completed,
+            file_size: j.file_size,
+            sources: j.sources.len(),
+            dest_path: j.dest_path.clone(),
+            error: j.error.clone(),
+        }
+    }
 }
 
 /// A submitted operation. Poll once per frame with [Self::try_recv], use
@@ -92,9 +110,13 @@ impl<T> Future for Request<T> {
 }
 
 type Reply<T> = oneshot::Sender<Result<T>>;
+enum BrowseMode {
+    Listing,
+    Link,
+}
 enum Command {
     Call(Box<dyn FnOnce(&mut Node) + Send>),
-    Browse(Key, Reply<u64>),
+    Browse(Key, BrowseMode, Reply<u64>),
     Block(Key, bool, Reply<()>),
     Action(String, &'static str, Reply<()>),
 }
@@ -201,7 +223,7 @@ impl Client {
                 ultrapeers,
                 leaves: r.peers.len() - ultrapeers,
                 shares: r.catalog.files.len(),
-                downloads: n.queue.store.jobs.len(),
+                downloads: n.queue.store.jobs.len() + n.queue.store.pending.len(),
                 active_uploads,
                 uploads_started,
                 scan_progress: n.scan_progress(),
@@ -288,14 +310,29 @@ impl Client {
     }
     /// Resolves to a search number when the direct listing arrives.
     pub fn browse(&self, key: Key) -> Request<u64> {
-        self.submit(|tx| Command::Browse(key, tx))
+        self.submit(|tx| Command::Browse(key, BrowseMode::Listing, tx))
+    }
+    /// Start a user-opened link. Retry only if no response or error arrives.
+    pub fn search_link(&self, text: impl Into<String>) -> Request<u64> {
+        let text = text.into();
+        self.call(move |n| n.search_link(&text))
+    }
+    /// Return the link's search number while the browse is still pending.
+    pub fn browse_link(&self, key: Key) -> Request<u64> {
+        self.submit(|tx| Command::Browse(key, BrowseMode::Link, tx))
     }
     pub fn searches(&self) -> Request<Vec<SearchInfo>> {
         self.call(|n| {
             Ok(n.router
                 .searches
                 .iter()
+                .filter(|s| !n.lookups.contains(s.number))
                 .map(|s| SearchInfo {
+                    link_attempt: n
+                        .requests
+                        .iter()
+                        .find(|r| r.number == s.number)
+                        .map(|r| r.attempt),
                     number: s.number,
                     text: s.text.clone(),
                     status: s.status,
@@ -333,7 +370,7 @@ impl Client {
     }
     pub fn clear_search(&self, search: u64) -> Request<()> {
         self.call(move |n| {
-            n.router.clear(search);
+            n.clear_search(search);
             Ok(())
         })
     }
@@ -342,6 +379,7 @@ impl Client {
             Ok(n.router
                 .searches
                 .iter()
+                .filter(|s| !n.lookups.contains(s.number))
                 .flat_map(|s| &s.hits)
                 .map(|h| h.result_no)
                 .collect())
@@ -370,6 +408,17 @@ impl Client {
     pub fn download(&self, number: u64, destination: Option<PathBuf>) -> Request<String> {
         self.enqueue(number, destination, false)
     }
+    /// Reserve a persistent download ID before a source or search connection is available.
+    pub fn download_by_hash(&self, hash: crate::wire::Hash) -> Request<String> {
+        self.call(move |node| {
+            node.lookups.offers_changed();
+            node.queue.queue_hash(hash)
+        })
+    }
+    /// Hash-only requests that have not yet received an offer.
+    pub fn pending_downloads(&self) -> Request<Vec<crate::downloads::PendingDownload>> {
+        self.call(|node| Ok(node.queue.store.pending.clone()))
+    }
     /// Always create a separate job, using the selected offer's filename.
     pub fn download_copy(&self, number: u64) -> Request<String> {
         self.enqueue(number, None, true)
@@ -390,22 +439,18 @@ impl Client {
     }
     /// Poll progress without copying every source and its attempt history.
     pub fn download_summaries(&self) -> Request<Vec<DownloadInfo>> {
+        self.call(|n| Ok(n.queue.store.jobs.iter().map(DownloadInfo::from).collect()))
+    }
+    /// One snapshot across both phases, including requests still finding their first source.
+    pub fn download_overview(
+        &self,
+    ) -> Request<(Vec<DownloadInfo>, Vec<crate::downloads::PendingDownload>)> {
         self.call(|n| {
-            Ok(n.queue
-                .store
-                .jobs
-                .iter()
-                .map(|j| DownloadInfo {
-                    id: j.id.clone(),
-                    file_name: j.file_name.clone(),
-                    status: j.status.clone(),
-                    bytes_completed: j.bytes_completed,
-                    file_size: j.file_size,
-                    sources: j.sources.len(),
-                    dest_path: j.dest_path.clone(),
-                    error: j.error.clone(),
-                })
-                .collect())
+            let store = &n.queue.store;
+            Ok((
+                store.jobs.iter().map(DownloadInfo::from).collect(),
+                store.pending.clone(),
+            ))
         })
     }
     pub fn job(&self, id: impl Into<String>) -> Request<Job> {
@@ -461,6 +506,7 @@ async fn dispatch(
         }
         Command::Action(id, action, tx) => {
             let result = node.queue.action(&id, action).await;
+            node.lookups.offers_changed();
             if result.is_ok()
                 && let Some(job) = node.queue.store.jobs.iter().find(|job| job.id == id)
             {
@@ -468,9 +514,13 @@ async fn dispatch(
             }
             let _ = tx.send(result);
         }
-        Command::Browse(key, tx) => {
-            if listings.len() >= 2 {
+        Command::Browse(key, mode, tx) => {
+            if listings.len() + node.link_browses() >= 2 {
                 let _ = tx.send(Err(anyhow!("too many pending browses")));
+                return;
+            }
+            if matches!(mode, BrowseMode::Link) {
+                let _ = tx.send(node.browse_link(key));
                 return;
             }
             match node.browse_request(key) {

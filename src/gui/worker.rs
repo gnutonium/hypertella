@@ -1,5 +1,7 @@
 //! All blocking client requests, profile IO and catalog filtering stay off the UI thread.
-use super::Tab;
+mod links;
+use super::{Tab, instance::Instance};
+use crate::links::Link;
 use anyhow::{Context, Result, bail, ensure};
 use hypertella::{Client, Config, Event, Mode, Profile, Request, Status, wire::urn};
 use std::{
@@ -66,6 +68,8 @@ pub enum JobOp {
 }
 
 pub enum Action {
+    Open(Link),
+    CancelLinks,
     Load(PathBuf),
     Apply(Settings),
     Start(PathBuf),
@@ -92,6 +96,17 @@ fn empty_results(search: &hypertella::SearchInfo) -> String {
     if let Some(error) = &search.error {
         return error.clone();
     }
+    if let Some(attempt) = search.link_attempt {
+        let kind = if search.queries_sent.is_some() {
+            "Searching"
+        } else {
+            "Requesting file list"
+        };
+        return format!(
+            "{kind}…  Attempt {attempt} of {}",
+            hypertella::policy::LINK_ATTEMPTS
+        );
+    }
     match (search.queries_sent, search.status) {
         (None, "complete") => "This peer returned an empty file list.".into(),
         (Some(0), "active") => "No queries sent yet.".into(),
@@ -102,6 +117,8 @@ fn empty_results(search: &hypertella::SearchInfo) -> String {
 }
 
 pub enum Update {
+    Activate,
+    Waiting(Vec<String>),
     Profile(Info),
     Online(String),
     Offline,
@@ -117,7 +134,7 @@ pub enum Update {
     Queries(Vec<Row>),
     Results(Vec<Row>),
     Sources(Vec<Row>),
-    Jobs(Vec<Row>),
+    Jobs(Vec<Row>, Vec<hypertella::downloads::PendingDownload>),
     Uploads(Vec<Row>, u64),
     Queued(String),
     Peers(Vec<Row>, Vec<Row>),
@@ -131,6 +148,8 @@ macro_rules! row {
 }
 
 struct Worker {
+    links: Vec<Link>,
+    store_path: Option<PathBuf>,
     tx: SyncSender<Update>,
     path: PathBuf,
     client: Option<Client>,
@@ -180,6 +199,7 @@ fn download_row(j: hypertella::DownloadInfo) -> Row {
         j.sources.to_string(),
         j.dest_path.display().to_string(),
         j.error.unwrap_or_default(),
+        Link::File(j.sha256).to_string(),
     ]
 }
 
@@ -221,8 +241,15 @@ fn upload_row(u: &hypertella::Upload) -> Row {
     ]
 }
 
-pub fn run(path: PathBuf, rx: Receiver<Action>, tx: SyncSender<Update>) -> Result<()> {
+pub fn run(
+    path: PathBuf,
+    rx: Receiver<Action>,
+    tx: SyncSender<Update>,
+    instance: Option<Instance>,
+) -> Result<()> {
     let mut app = Worker {
+        links: Vec::new(),
+        store_path: None,
         tx,
         path,
         client: None,
@@ -239,6 +266,7 @@ pub fn run(path: PathBuf, rx: Receiver<Action>, tx: SyncSender<Update>) -> Resul
         app.error(e);
     }
     let mut next = Instant::now();
+    let mut inbox = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(action) => {
@@ -253,6 +281,26 @@ pub fn run(path: PathBuf, rx: Receiver<Action>, tx: SyncSender<Update>) -> Resul
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if let Some(instance) = &instance
+            && Instant::now() >= inbox
+        {
+            inbox = Instant::now() + Duration::from_millis(250);
+            match instance.read() {
+                Ok(messages) => {
+                    for message in messages {
+                        app.send(Update::Activate);
+                        if let Some(link) = message {
+                            app.open(link);
+                            next = Instant::now();
+                        }
+                    }
+                }
+                Err(e) => {
+                    app.error(e);
+                    inbox += Duration::from_secs(10);
+                }
+            }
         }
         if app.client.is_none() {
             continue;
@@ -294,7 +342,14 @@ impl Worker {
         self.send(Update::Error(format!("{e:#}")));
     }
     fn profile(&mut self, p: Profile) -> Result<()> {
+        let jobs = p.jobs();
+        if self.store_path.as_ref().is_some_and(|old| *old != jobs) {
+            self.links.clear();
+            self.send(Update::Waiting(vec![]));
+            self.send(Update::Jobs(vec![], vec![]));
+        }
         self.path = p.file.clone();
+        self.store_path = Some(jobs);
         let mut value = serde_json::to_value(p.cfg())?;
         let fields = value.as_object_mut().context("Expected an object")?;
         fields.remove("mode");
@@ -311,6 +366,7 @@ impl Worker {
             shared: p.shared,
             partial: p.partial,
         }));
+        self.load_offline_jobs()?;
         Ok(())
     }
     fn load(&mut self, path: &Path) -> Result<()> {
@@ -318,6 +374,8 @@ impl Worker {
         self.profile(Profile::load(path)?)
     }
     fn stop(&mut self) -> Result<()> {
+        self.links.clear();
+        self.send(Update::Waiting(vec![]));
         self.browsing.clear();
         self.query = None;
         self.last_results = None;
@@ -338,6 +396,17 @@ impl Worker {
     fn action(&mut self, action: Action) -> Result<()> {
         use Action::*;
         let action = match action {
+            Open(link) => {
+                self.send(Update::Activate);
+                self.open(link);
+                return Ok(());
+            }
+            Job(op, id) if self.client.is_none() => return self.offline_job(op, &id),
+            CancelLinks => {
+                self.links.clear();
+                self.send(Update::Waiting(vec![]));
+                return Ok(());
+            }
             Load(path) => return self.load(&path),
             Apply(settings) => {
                 ensure!(self.client.is_none(), "Stop before editing settings");
@@ -442,6 +511,10 @@ impl Worker {
                 JobOp::Resume => c.resume(id).wait()?,
                 JobOp::Remove => c.remove(id).wait()?,
                 JobOp::Details => {
+                    if let Some(p) = c.pending_downloads().wait()?.iter().find(|p| p.id == id) {
+                        self.show_link(p);
+                        return Ok(());
+                    }
                     let job = c.job(id).wait()?;
                     self.send(Update::Details(
                         format!("Download {}", job.id),
@@ -498,8 +571,10 @@ impl Worker {
     }
 
     fn snapshot(&mut self) -> Result<()> {
+        let status = self.client.as_ref().unwrap().status().wait()?;
+        let connected = status.ultrapeers + status.leaves > 0;
+        self.start_links(connected);
         let c = self.client.as_ref().unwrap();
-        let status = c.status().wait()?;
         let scanning = status.scan_progress.is_some();
         let uploads_started = status.uploads_started;
         self.send(Update::Status(status));
@@ -508,7 +583,26 @@ impl Worker {
                 let qs = c.searches().wait()?;
                 self.send(Update::Queries(
                     qs.iter()
-                        .map(|s| row![s.number, s.text, s.results, s.status, empty_results(s)])
+                        .map(|s| {
+                            row![
+                                s.number,
+                                s.text,
+                                s.results,
+                                s.link_attempt.map_or_else(
+                                    || s.status.to_string(),
+                                    |n| format!(
+                                        "Attempt {n} of {}",
+                                        hypertella::policy::LINK_ATTEMPTS
+                                    )
+                                ),
+                                empty_results(s),
+                                if s.queries_sent.is_some() {
+                                    "search"
+                                } else {
+                                    ""
+                                }
+                            ]
+                        })
                         .collect(),
                 ));
                 if let Some(q) = qs.iter().find(|q| Some(q.number) == self.query) {
@@ -537,13 +631,10 @@ impl Worker {
                     self.last_results = Some((0, 0));
                 }
             }
-            Tab::Downloads => self.send(Update::Jobs(
-                c.download_summaries()
-                    .wait()?
-                    .into_iter()
-                    .map(download_row)
-                    .collect(),
-            )),
+            Tab::Downloads => {
+                let (jobs, pending) = c.download_overview().wait()?;
+                self.show_jobs(jobs, pending, connected);
+            }
             Tab::Uploads => self.send(Update::Uploads(
                 c.uploads().wait()?.iter().map(upload_row).collect(),
                 uploads_started,
@@ -621,7 +712,7 @@ mod tests {
         std::fs::write(p.shared.join("sample.txt"), b"hello")?;
         let (tx, commands) = mpsc::sync_channel(8);
         let (updates, rx) = mpsc::sync_channel(32);
-        let worker = std::thread::spawn(move || run(path, commands, updates));
+        let worker = std::thread::spawn(move || run(path, commands, updates, None));
         tx.send(Action::Start(p.shared)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut scanned = false;
@@ -661,7 +752,7 @@ mod tests {
         let seed = p.doc.state.seed.clone();
         let (tx, commands) = mpsc::sync_channel(8);
         let (updates, rx) = mpsc::sync_channel(32);
-        let worker = std::thread::spawn(move || run(path, commands, updates));
+        let worker = std::thread::spawn(move || run(path, commands, updates, None));
         let receive = || rx.recv_timeout(Duration::from_secs(5));
         let Update::Profile(info) = receive()? else {
             panic!("expected offline profile")

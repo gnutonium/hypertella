@@ -251,6 +251,7 @@ async fn later_source_resumes_a_partial_and_aliases_allow_independent_copies() -
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.id, id);
+        assert_eq!(row.sha256, complete.sha256);
         assert_eq!(row.file_name, complete.file_name);
         assert_eq!(row.status, "complete");
         assert_eq!(row.sources, complete.sources.len());
@@ -573,6 +574,92 @@ async fn direct_between_leaves_without_search_links() -> Result<()> {
         assert!(sender.open_direct(key, request).await.is_err());
         sender.shutdown()?;
         receiver.shutdown()?;
+        root.destroy().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn file_links_survive_restart_and_resolve_from_search_and_browse() -> Result<()> {
+    use peeroxide_dht::hyperdht::{HyperDhtConfig, spawn};
+    use sha2::{Digest, Sha256};
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let runtime = libudx::UdxRuntime::new()?;
+        let mut config = HyperDhtConfig::default();
+        config.dht.host = "127.0.0.1".into();
+        config.dht.firewalled = false;
+        let (_, root, _) = spawn(&runtime, config).await?;
+        let local = format!("127.0.0.1:{}", root.local_port().await?);
+        let tmp = tempfile::tempdir()?;
+        let profile = |name: &str, mode| {
+            Profile::configure(
+                &tmp.path().join(name).join("profile.json"),
+                Config {
+                    mode,
+                    bootstrap: Some(vec![local.clone()]),
+                    ..Config::default()
+                },
+            )
+        };
+        let player = profile("player", Mode::Leaf)?;
+        let path = player.file.clone();
+        let partial = player.partial.clone();
+        let client = Client::start(player)?;
+        let hash = Sha256::digest(b"cold start").into();
+        let id = client.download_by_hash(hash).await?;
+        assert_eq!(client.download_by_hash(hash).await?, id);
+        let other = client.download_by_hash([55; 32]).await?;
+        client.remove(&other).await?;
+        client.pause(&id).await?;
+        assert_eq!(client.status().await?.downloads, 1);
+        assert!(client.downloads().await?.is_empty());
+        assert!(fs::read_dir(&partial)?.next().is_none());
+        client.shutdown()?;
+
+        let mut client = Client::open(&path)?;
+        let waiting = client.pending_downloads().await?;
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].id, id);
+        assert!(waiting[0].paused);
+        client.resume(&id).await?;
+        let source = profile("source", Mode::Ultra)?;
+        fs::write(source.shared.join("first.txt"), b"cold start")?;
+        fs::write(source.shared.join("second.txt"), b"already connected")?;
+        let mut source = Client::start(source)?;
+        while !matches!(source.event().await?, Event::ScanComplete { files: 2 }) {}
+        client.connect(source.public_key()).await?;
+        while !matches!(client.event().await?, Event::PeerConnected { .. }) {}
+        while !client.pending_downloads().await?.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let done = wait_for_completion(&client, &id).await?;
+        assert_eq!(fs::read(done.dest_path)?, b"cold start");
+        assert_eq!(client.download_by_hash(hash).await?, id);
+        assert!(client.searches().await?.is_empty());
+        let browse = client.browse_link(source.public_key()).await?;
+        while client.searches().await?[0].status == "active" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(client.searches().await?[0].status, "complete");
+        assert_eq!(client.results(browse).await?.len(), 2);
+        let sent = client.status().await?.stats.sent;
+        let hash = Sha256::digest(b"already connected").into();
+        let id = client.download_by_hash(hash).await?;
+        while !client.pending_downloads().await?.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let done = wait_for_completion(&client, &id).await?;
+        assert_eq!(fs::read(done.dest_path)?, b"already connected");
+        assert_eq!(
+            client.status().await?.stats.sent,
+            sent,
+            "reuse a cached browse offer"
+        );
+        assert_eq!(client.searches().await?[0].number, browse);
+        assert_eq!(client.downloads().await?.len(), 2);
+        client.shutdown()?;
+        source.shutdown()?;
         root.destroy().await?;
         Ok(())
     })

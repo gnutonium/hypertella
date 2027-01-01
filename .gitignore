@@ -12,6 +12,7 @@
 !/hypertella.json.example
 .tmp??????
 downloads/
+!/src/downloads/
 incomplete/
 shared/
 *.part

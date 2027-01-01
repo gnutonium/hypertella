@@ -1,6 +1,81 @@
 use super::*;
-use hypertella::downloads::safe_name;
+use hypertella::downloads::{LookupState, safe_name};
 use worker::{JobOp, PAGE_SIZE, PeerOp};
+
+pub(super) fn open_link(ui: &mut Ui, text: &mut String, focus: &mut bool) -> Option<Link> {
+    ui.heading("Open link");
+    let field = ui
+        .horizontal(|ui| {
+            let field = ui.add_sized(
+                [ui.available_width() - 80., 30.],
+                TextEdit::singleline(text)
+                    .hint_text("hypertella://…")
+                    .margin(Margin::symmetric(9, 6))
+                    .char_limit(crate::links::MAX_URI + 1),
+            );
+            if std::mem::take(focus) {
+                field.request_focus();
+            }
+            if ui.button("Paste").clicked() {
+                text.clear();
+                field.request_focus();
+                ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
+            }
+            field
+        })
+        .inner;
+    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let link = Link::uri(text);
+    let label = match &link {
+        Ok(Link::File(hash)) => {
+            let hash = hex::encode(hash);
+            ui.label(format!(
+                "Download {}…{} to your shared folder.",
+                &hash[..12],
+                &hash[56..]
+            ));
+            "Queue download"
+        }
+        Ok(Link::Peer(key)) => {
+            let key = hex::encode(key);
+            ui.label(format!(
+                "Browse the files shared by {}…{}",
+                &key[..12],
+                &key[56..]
+            ));
+            "Browse"
+        }
+        Ok(Link::Search(query)) => {
+            ui.add(Label::new(format!("Search for {query}")).truncate())
+                .on_hover_text(query);
+            "Search"
+        }
+        Err(e) => {
+            if text.trim().is_empty() {
+                ui.colored_label(
+                    MUTED,
+                    "Paste a Hypertella link, SHA-256 URN or SHA-256 magnet.",
+                );
+            } else {
+                ui.colored_label(ERROR, e.to_string());
+            }
+            if enter {
+                field.request_focus();
+            }
+            "Open"
+        }
+    };
+    ui.horizontal(|ui| {
+        if ui.button("Cancel").clicked() {
+            ui.close();
+        }
+        if primary(ui, label, link.is_ok()) || enter {
+            return link.ok();
+        }
+        None
+    })
+    .inner
+}
 
 fn save_as_dialog(directory: PathBuf, offered_name: &str) -> FileDialog {
     FileDialog::new()
@@ -11,17 +86,44 @@ fn save_as_dialog(directory: PathBuf, offered_name: &str) -> FileDialog {
 impl Desktop {
     pub(super) fn search(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let enter = field(ui, &mut self.state.text, "Filename or SHA-256 URN", 215.);
-            let enabled = self.online() && !self.state.text.trim().is_empty();
-            if primary(ui, "Search", enabled) || (enter && enabled) {
-                let query = std::mem::take(&mut self.state.text);
-                self.send(Action::Search(query));
+            let enter = field(
+                ui,
+                &mut self.state.text,
+                "Filename, SHA-256 URN or link",
+                365.,
+            );
+            let text = self.state.text.trim();
+            let is_link = Link::is_link(text);
+            let parsed = is_link.then(|| Link::parse(text));
+            let label = match &parsed {
+                Some(Ok(Link::File(_))) => "Download",
+                Some(Ok(Link::Peer(_))) => "Browse",
+                _ => "Search",
+            };
+            let enabled = (self.online() || is_link) && !text.is_empty();
+            if primary(ui, label, enabled) || (enter && enabled) {
+                match parsed.unwrap_or_else(|| Link::input(text)) {
+                    Ok(link) => {
+                        self.state.text.clear();
+                        match link {
+                            Link::Search(q) if !is_link => self.send(Action::Search(q)),
+                            other => self.send(Action::Open(other)),
+                        }
+                    }
+                    Err(e) => self.note(e.to_string(), true),
+                }
             }
             let query = self.state.queries.number();
             if button(ui, "Close search", query.is_some())
                 && let Some(id) = query
             {
                 self.send(Action::Clear(id));
+            }
+            let search = self.state.queries.current().filter(|q| !q[5].is_empty());
+            if button(ui, "Copy search link", search.is_some())
+                && let Some(q) = search
+            {
+                ui.ctx().copy_text(Link::Search(q[1].clone()).to_string());
             }
         });
         let height = (ui.available_height() * 0.30).clamp(84., 170.);
@@ -45,7 +147,7 @@ impl Desktop {
         {
             self.send(Action::Select(id));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong("Results");
             let id = self.state.results.number();
             let enabled = id.is_some();
@@ -82,6 +184,7 @@ impl Desktop {
                         .copy_text(self.state.results.current().unwrap()[i].clone());
                 }
             }
+            copy_file_link(ui, self.state.results.current().map(|r| &r[6]));
         });
         let empty = self
             .state
@@ -159,19 +262,39 @@ impl Desktop {
     }
     pub(super) fn downloads(&mut self, ui: &mut Ui) {
         let mut action = None;
+        if !self.online() && !self.state.jobs.rows.is_empty() {
+            ui.label("Review the shared folder above and click Start to continue downloads.");
+        }
         ui.horizontal(|ui| {
             let job = self.state.jobs.current();
+            let pending = job.and_then(|j| self.state.pending.iter().find(|p| p.id == j[0]));
+            let retry = pending.is_some_and(|p| matches!(p.state, LookupState::Retry { .. }));
             for (label, op) in [
                 ("Pause", JobOp::Pause),
-                ("Resume", JobOp::Resume),
+                (if retry { "Retry now" } else { "Resume" }, JobOp::Resume),
                 ("Remove", JobOp::Remove),
                 ("Details", JobOp::Details),
             ] {
-                if button(ui, label, job.is_some()) {
+                let enabled = if let Some(p) = pending {
+                    match op {
+                        JobOp::Pause => !p.paused,
+                        JobOp::Resume => p.paused || retry,
+                        _ => true,
+                    }
+                } else {
+                    self.online() && job.is_some()
+                };
+                if button(ui, label, enabled) {
                     action = Some(op);
                 }
             }
-            if button(ui, "Copy path", job.is_some())
+            if button(ui, "Copy link", job.is_some())
+                && let Some(j) = job
+            {
+                ui.ctx().copy_text(j[9].clone());
+            }
+            if pending.is_none()
+                && button(ui, "Copy path", job.is_some())
                 && let Some(j) = job
             {
                 ui.ctx().copy_text(j[7].clone());
@@ -183,7 +306,7 @@ impl Desktop {
             &[
                 ("ID", 58.),
                 ("Filename", -1.),
-                ("State", 132.),
+                ("State", 145.),
                 ("Progress", 90.),
                 ("Received", 103.),
                 ("Size", 100.),
@@ -192,6 +315,12 @@ impl Desktop {
             ui.available_height() - 34.,
             "Select a search result and choose Download to start a transfer.",
         ) == Some(true)
+            && (self.online()
+                || self
+                    .state
+                    .pending
+                    .iter()
+                    .any(|p| Some(&p.id) == self.state.jobs.selected.as_ref()))
         {
             action = Some(JobOp::Details);
         }
@@ -201,6 +330,9 @@ impl Desktop {
             if let Some(op) = action {
                 let a = Action::Job(op, j[0].clone());
                 match op {
+                    JobOp::Remove if self.state.pending.iter().any(|p| p.id == j[0]) => {
+                        self.send(a)
+                    }
                     JobOp::Remove => {
                         self.dialog = Some(Dialog::Confirm(
                             "Remove download?",
@@ -271,6 +403,7 @@ impl Desktop {
             if button(ui, "Copy key", !self.state.peer.is_empty()) {
                 ui.ctx().copy_text(self.state.peer.clone());
             }
+            copy_peer_link(ui, &self.state.peer);
         });
         if self
             .state
@@ -291,7 +424,7 @@ impl Desktop {
     pub(super) fn shares(&mut self, ui: &mut Ui) {
         let enabled = self.online();
         ui.horizontal(|ui| {
-            let enter = field(ui, &mut self.state.filter, "Filter by filename", 365.);
+            let enter = field(ui, &mut self.state.filter, "Filter by filename", 455.);
             if button(ui, "Filter", enabled) || (enter && enabled) {
                 self.filter(0);
             }
@@ -306,6 +439,7 @@ impl Desktop {
                 ui.ctx()
                     .copy_text(self.state.shares.current().unwrap()[3].clone());
             }
+            copy_file_link(ui, self.state.shares.current().map(|r| &r[3]));
         });
         self.state.shares.show(
             ui,
@@ -356,6 +490,7 @@ impl Desktop {
                 if ui.button("Copy").clicked() {
                     ui.ctx().copy_text(self.state.key.clone());
                 }
+                copy_peer_link(ui, &self.state.key);
             } else {
                 ui.label("Start to view your key and routing activity.");
             }
@@ -495,5 +630,24 @@ fn save_as_suggests_only_a_filename() {
         let config = dialog.config_mut();
         assert_eq!(config.initial_directory, folder);
         assert_eq!(config.default_file_name, expected);
+    }
+}
+
+fn copy_file_link(ui: &mut Ui, urn: Option<&String>) {
+    if button(ui, "Copy link", urn.is_some())
+        && let Some(urn) = urn
+        && let Ok(q) = hypertella::wire::Query::new(urn)
+        && let Some(hash) = q.hash
+    {
+        ui.ctx().copy_text(Link::File(hash).to_string());
+    }
+}
+
+fn copy_peer_link(ui: &mut Ui, key: &str) {
+    let peer = hypertella::config::key(key);
+    if button(ui, "Copy peer link", peer.is_ok())
+        && let Ok(peer) = peer
+    {
+        ui.ctx().copy_text(Link::Peer(peer).to_string());
     }
 }

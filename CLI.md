@@ -8,6 +8,19 @@ The examples use `hypertella` as the executable name. Substitute the path to you
 
 **Hypertella shares the downloads folder by default.** Check its contents before connecting.
 
+### Desktop links
+
+Use **Open link…** (**Ctrl+O** or **⌘O**) or run `hypertella --open "hypertella://search?q=linux+iso"` without registering a handler. Specify `--config <file>` before `--open` to target a desktop launched with that profile. A new desktop waits for **Start** before connecting.
+
+To open links from other apps on Linux or Windows, register the installed executable for the current user with `hypertella --register-links`. On macOS, open `Hypertella.app` once.
+
+On Linux, registration writes a separate hidden `hypertella-links.desktop` under `$XDG_DATA_HOME/applications` (normally `~/.local/share/applications`) and uses `xdg-mime` from xdg-utils. Check the association and try a link with these commands.
+
+```sh
+xdg-mime query default x-scheme-handler/hypertella
+xdg-open 'hypertella://search?q=linux+iso'
+```
+
 ## Find files
 
 Type these commands at the Hypertella prompt. Press **Enter** to run a command. Type `help` for a command list.
@@ -21,12 +34,20 @@ Type these commands at the Hypertella prompt. Press **Enter** to run a command. 
 | `results q1` | Just the files from search `q1`. |
 | `info 2` | The size, source and other details of result 2. |
 | `magnet 2` | A magnet link for result 2. |
+| `link 2` | A Hypertella file link containing only the SHA-256. |
+| `open hypertella://search?q=linux+iso` | Open a search for `linux iso`. Use `%2B` for a literal plus sign. |
+| `open hypertella://peer/<public-key>` | Start a browse and return its search ID. |
+| `open hypertella://file/sha256/<hash>` | Queue a download immediately, even before a peer connects. |
 | `clear q1` | Close search `q1` and remove its results. |
 | `clear` | Close all searches. Downloads keep running. |
 
 Search by words or by a complete `urn:sha256:<64 hex digits>`. The `shares` and `info` commands display these identifiers. Word searches match parts of words in filenames and folder names. Every search term must match the same relative path. For example, `search cafe tan` matches `Café/Tango.mp3`. A search starts nearby and expands after roughly one and three seconds if fewer than ten distinct files have arrived. An exact hash search counts distinct peers instead. It samples the network, so repeating a rare search may find different sources. `clear q1` cancels later rounds.
 
 If you have no peers yet, wait for a connection and repeat your search. Once you see a search ID, you can run `results` again as more replies arrive.
+
+Link searches and browses retry twice after 20 seconds of silence per attempt. A result, an empty listing or an explicit error ends the retries. A SHA-256 magnet or URN runs an exact search without downloading. File links take only 64 hexadecimal digits after `/sha256/`. Extra metadata is rejected. The peer supplies the name and size.
+
+For a queued file link, `downloads` and `status` show the download ID and hash until a source replies. `pause`, `resume` and `remove` work during lookup. The download keeps the same ID when the transfer starts. If the first three searches find no source, automatic retries back off from 30 seconds to a maximum of five minutes. Use `resume d1` to retry sooner.
 
 ### Browse one person's files
 
